@@ -85,6 +85,8 @@ class RamOptimizer:
         "acrotray": "Asistente en bandeja de Adobe Acrobat.",
         "armsvc": "Agente de actualización de Adobe Acrobat.",
         "steamwebhelper": "Navegador interno en segundo plano de Steam.",
+        "crossdevicemanager": "Servicio de integración de dispositivos móviles de Windows 11.",
+        "clipchamp": "Proceso auxiliar en segundo plano de Microsoft Clipchamp.",
     }
 
     # Core Windows OS & current session processes that should NEVER be killed by the user
@@ -200,7 +202,10 @@ class RamOptimizer:
         swap_used = int(sw.used)
 
         cores = psutil.cpu_count(logical=True) or 4
-        cpu_usage_pct = int(round(psutil.cpu_percent(interval=None)))
+        raw_cpu = psutil.cpu_percent(interval=None)
+        if raw_cpu <= 0.0:
+            raw_cpu = psutil.cpu_percent(interval=0.04)
+        cpu_usage_pct = int(round(raw_cpu))
 
         compressed_bytes = 0
         top_cpu_name = "En reposo"

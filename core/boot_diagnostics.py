@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from core.utils import expand_home, get_chip_name, get_total_ram_label
+from core.utils import expand_home, get_chip_name, get_total_ram_label, get_user_desktop_dir
 
 
 @dataclass
@@ -173,7 +173,7 @@ class BootDiagnostics:
     @classmethod
     def _check_desktop_overload(cls) -> BootIssueCard:
         """Windows Explorer draws and renders icons for every file placed directly on ~/Desktop."""
-        desktop = expand_home("~/Desktop")
+        desktop = get_user_desktop_dir()
         count = 0
         loose_media = 0
         loose_exts = {".png", ".jpg", ".jpeg", ".mp4", ".mov", ".zip", ".docx", ".pdf", ".exe", ".iso"}
@@ -468,7 +468,7 @@ class BootDiagnostics:
     @classmethod
     def execute_fix(cls, action_key: str) -> str:
         if action_key == "CLEAN_DESKTOP_LOOSE":
-            desktop = expand_home("~/Desktop")
+            desktop = get_user_desktop_dir()
             target_dir = os.path.join(desktop, "Archivos_no borrar")
             os.makedirs(target_dir, exist_ok=True)
             moved = 0
@@ -479,9 +479,17 @@ class BootDiagnostics:
                         _, ext = os.path.splitext(entry.name.lower())
                         if ext in loose_exts:
                             dst = os.path.join(target_dir, entry.name)
-                            if not os.path.exists(dst):
+                            if os.path.exists(dst):
+                                base, extension = os.path.splitext(entry.name)
+                                counter = 1
+                                while os.path.exists(os.path.join(target_dir, f"{base} ({counter}){extension}")):
+                                    counter += 1
+                                dst = os.path.join(target_dir, f"{base} ({counter}){extension}")
+                            try:
                                 os.rename(entry.path, dst)
                                 moved += 1
+                            except OSError:
+                                pass
             except Exception:
                 pass
             if moved > 0:

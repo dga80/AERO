@@ -8,7 +8,7 @@ from typing import Callable, Optional
 from send2trash import send2trash
 
 from core.models import CleanStrategy, ScanItem
-from core.utils import CREATE_NO_WINDOW, expand_home, fast_dir_size, is_user_admin
+from core.utils import CREATE_NO_WINDOW, expand_home, fast_dir_size, format_size, get_entry_size, is_user_admin
 
 
 @dataclass
@@ -20,7 +20,9 @@ class CleanResult:
 
 @functools.lru_cache(maxsize=1)
 def _get_protected_roots() -> set[str]:
+    sys_drive = os.environ.get("SystemDrive", "C:") + "\\"
     return {
+        os.path.normcase(os.path.realpath(sys_drive)),
         os.path.normcase(os.path.realpath(expand_home("~"))),
         os.path.normcase(os.path.realpath(expand_home("~/.cache"))),
         os.path.normcase(os.path.realpath(expand_home("~/Downloads"))),
@@ -30,8 +32,12 @@ def _get_protected_roots() -> set[str]:
         os.path.normcase(os.path.realpath(expand_home(r"%LOCALAPPDATA%\Temp"))),
         os.path.normcase(os.path.realpath(expand_home(r"%APPDATA%"))),
         os.path.normcase(os.path.realpath(expand_home(r"%PROGRAMDATA%"))),
+        os.path.normcase(os.path.realpath(expand_home(r"%ProgramFiles%"))),
+        os.path.normcase(os.path.realpath(expand_home(r"%ProgramFiles(x86)%"))),
         os.path.normcase(os.path.realpath(expand_home(r"%WINDIR%"))),
+        os.path.normcase(os.path.realpath(expand_home(r"%WINDIR%\System32"))),
         os.path.normcase(os.path.realpath(expand_home(r"%WINDIR%\Temp"))),
+        os.path.normcase(os.path.realpath(expand_home(r"%USERPROFILE%\.."))),
     }
 
 
@@ -50,7 +56,7 @@ def _is_system_path(path: str) -> bool:
     try:
         norm = os.path.normcase(os.path.realpath(os.path.normpath(path)))
         windir = os.path.normcase(os.path.realpath(expand_home(r"%WINDIR%")))
-        return norm.startswith(windir)
+        return norm.startswith(windir + os.sep) or norm == windir
     except Exception:
         return False
 
@@ -114,36 +120,83 @@ class SafeCleaner:
                     bytes_freed += actual_freed if actual_freed > 0 else item.size_bytes
                 continue
 
-            # Standard directory contents cleaning
-            if item.clean_strategy == CleanStrategy.DELETE_CONTENTS and os.path.isdir(target_path):
-                freed_any, errs = cls._trash_directory_contents(target_path)
+            # Special case 2: Explorer Thumbnail cache (thumbcache_*.db & iconcache_*.db only)
+            if item.clean_strategy == CleanStrategy.DELETE_THUMBCACHE:
+                freed_any, errs, actual_freed = cls._clean_explorer_thumbcaches(target_path)
                 errors_skipped += errs
+                bytes_freed += actual_freed
                 if freed_any or errs == 0:
                     succeeded_ids.append(item.id)
-                    bytes_freed += item.size_bytes
-            else:
-                try:
-                    send2trash(target_path)
+                continue
+
+            # Special case 3: Windows CBS Archived Logs (CbsPersist_*.log & *.cab only)
+            if item.clean_strategy == CleanStrategy.DELETE_CBS_LOGS:
+                freed_any, errs, actual_freed = cls._clean_cbs_logs(target_path)
+                errors_skipped += errs
+                bytes_freed += actual_freed
+                if freed_any or errs == 0:
                     succeeded_ids.append(item.id)
-                    bytes_freed += item.size_bytes
-                except (PermissionError, FileNotFoundError, OSError):
-                    # On Windows, if a file inside a folder is locked, fall back to cleaning unlocked children
-                    if os.path.isdir(target_path):
-                        freed_any, errs = cls._trash_directory_contents(target_path)
-                        errors_skipped += errs
-                        if freed_any:
-                            succeeded_ids.append(item.id)
-                            bytes_freed += item.size_bytes
-                    elif is_user_admin() and _is_system_path(target_path):
-                        if cls._permanent_delete_entry(target_path):
-                            succeeded_ids.append(item.id)
-                            bytes_freed += item.size_bytes
-                        else:
-                            errors_skipped += 1
+                continue
+
+            # Special case 4: Windows.old previous installation directory
+            if target_path.lower() == r"c:\windows.old":
+                freed_any, errs, actual_freed = cls._clean_windows_old(
+                    target_path,
+                    progress_callback=progress_callback,
+                    progress_val=current_progress,
+                )
+                errors_skipped += errs
+                bytes_freed += actual_freed
+                if actual_freed > 0 or not os.path.exists(target_path):
+                    succeeded_ids.append(item.id)
+                continue
+
+            # Standard directory contents cleaning
+            if item.clean_strategy == CleanStrategy.DELETE_CONTENTS and os.path.isdir(target_path):
+                initial_sz = get_entry_size(target_path)
+                freed_any, errs, actual_freed = cls._trash_directory_contents(target_path)
+                remaining_sz = get_entry_size(target_path)
+                real_freed = max(actual_freed, max(0, initial_sz - remaining_sz))
+                errors_skipped += errs
+                bytes_freed += real_freed
+                if remaining_sz < 1024 * 1024 or not os.path.exists(target_path):
+                    succeeded_ids.append(item.id)
+                elif freed_any:
+                    item.size_bytes = remaining_sz
+                    item.selected = False
+                    item.warning_label = f"ℹ️ Se liberaron {format_size(real_freed)}. Archivos en uso activo se conservaron."
+                continue
+
+            # Standard single item deletion
+            initial_sz = get_entry_size(target_path)
+            try:
+                send2trash(target_path)
+                succeeded_ids.append(item.id)
+                bytes_freed += item.size_bytes
+            except (PermissionError, FileNotFoundError, OSError):
+                # On Windows, if a file inside a folder is locked, fall back to cleaning unlocked children
+                if os.path.isdir(target_path):
+                    freed_any, errs, actual_freed = cls._trash_directory_contents(target_path)
+                    remaining_sz = get_entry_size(target_path)
+                    real_freed = max(actual_freed, max(0, initial_sz - remaining_sz))
+                    errors_skipped += errs
+                    bytes_freed += real_freed
+                    if not os.path.exists(target_path) or remaining_sz < 1024 * 1024:
+                        succeeded_ids.append(item.id)
+                    elif freed_any:
+                        item.size_bytes = remaining_sz
+                        item.selected = False
+                        item.warning_label = f"ℹ️ Se liberaron {format_size(real_freed)}. Archivos en uso activo se conservaron."
+                elif is_user_admin() and _is_system_path(target_path):
+                    if cls._permanent_delete_entry(target_path):
+                        succeeded_ids.append(item.id)
+                        bytes_freed += item.size_bytes
                     else:
                         errors_skipped += 1
-                except Exception:
+                else:
                     errors_skipped += 1
+            except Exception:
+                errors_skipped += 1
 
         return CleanResult(
             succeeded_ids=succeeded_ids,
@@ -261,27 +314,138 @@ class SafeCleaner:
         return freed_any, errors, actual_freed
 
     @classmethod
-    def _trash_directory_contents(cls, dir_path: str) -> tuple[bool, int]:
-        """Sends internal children of dir_path to Recycle Bin while keeping dir_path intact.
-        If send2trash fails because the path is a system directory (e.g. C:\\Windows\\Temp),
-        falls back to safe permanent deletion of the unlocked temporary files.
+    def _clean_explorer_thumbcaches(cls, dir_path: str) -> tuple[bool, int, int]:
+        """Safely removes only thumbcache_*.db and iconcache_*.db files from Explorer cache,
+        leaving all other Explorer databases and configuration files intact.
         """
         freed_any = False
         errors = 0
+        actual_freed = 0
+        if not os.path.isdir(dir_path):
+            return True, 0, 0
+        try:
+            with os.scandir(dir_path) as it:
+                for entry in it:
+                    name_lower = entry.name.lower()
+                    if (name_lower.startswith("thumbcache_") or name_lower.startswith("iconcache_")) and name_lower.endswith(".db"):
+                        sz = get_entry_size(entry.path)
+                        trashed = False
+                        try:
+                            send2trash(entry.path)
+                            trashed = True
+                            freed_any = True
+                            actual_freed += sz
+                        except Exception:
+                            pass
+                        if not trashed:
+                            if cls._permanent_delete_entry(entry.path):
+                                freed_any = True
+                                actual_freed += sz
+                            else:
+                                errors += 1
+        except Exception:
+            errors += 1
+        return freed_any, errors, actual_freed
+
+    @classmethod
+    def _clean_cbs_logs(cls, dir_path: str) -> tuple[bool, int, int]:
+        """Safely removes only archived CbsPersist_*.log and CbsPersist_*.cab files from C:\\Windows\\Logs\\CBS,
+        leaving CBS.log, FilterList.log, and active Windows logging completely intact.
+        """
+        if not is_user_admin():
+            return False, 1, 0
+        freed_any = False
+        errors = 0
+        actual_freed = 0
+        if not os.path.isdir(dir_path):
+            return True, 0, 0
+        try:
+            with os.scandir(dir_path) as it:
+                for entry in it:
+                    name_lower = entry.name.lower()
+                    if name_lower.startswith("cbspersist_") and (name_lower.endswith(".log") or name_lower.endswith(".cab")):
+                        sz = get_entry_size(entry.path)
+                        if cls._permanent_delete_entry(entry.path):
+                            freed_any = True
+                            actual_freed += sz
+                        else:
+                            errors += 1
+        except Exception:
+            errors += 1
+        return freed_any, errors, actual_freed
+
+    @classmethod
+    def _clean_windows_old(
+        cls,
+        dir_path: str,
+        progress_callback: Optional[Callable[[str, float], None]] = None,
+        progress_val: float = 0.5,
+    ) -> tuple[bool, int, int]:
+        """Safely removes C:\\Windows.old previous installation directory using takeown and icacls fallback."""
+        initial_sz = fast_dir_size(dir_path)
+        if initial_sz <= 0 and not os.path.exists(dir_path):
+            return True, 0, 0
+
+        if not is_user_admin():
+            if progress_callback:
+                progress_callback("Error: Se requieren permisos de Administrador para eliminar C:\\Windows.old.", progress_val)
+            return False, 1, 0
+
+        if progress_callback:
+            progress_callback("Liberando C:\\Windows.old (copia de versión anterior)...", progress_val)
+
+        # Grant administrators full control on Windows.old so protected files can be deleted
+        try:
+            subprocess.run(
+                ["takeown", "/F", dir_path, "/A", "/R", "/D", "Y"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                creationflags=CREATE_NO_WINDOW,
+                check=False,
+            )
+            subprocess.run(
+                ["icacls", dir_path, "/grant", "Administrators:F", "/T", "/C", "/Q"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=30,
+                creationflags=CREATE_NO_WINDOW,
+                check=False,
+            )
+        except Exception:
+            pass
+
+        cls._permanent_delete_entry(dir_path)
+        remaining_sz = fast_dir_size(dir_path) if os.path.exists(dir_path) else 0
+        actual_freed = max(0, initial_sz - remaining_sz)
+        return (actual_freed > 0 or not os.path.exists(dir_path)), 0, actual_freed
+
+    @classmethod
+    def _trash_directory_contents(cls, dir_path: str) -> tuple[bool, int, int]:
+        """Sends internal children of dir_path to Recycle Bin while keeping dir_path intact.
+        If send2trash fails because the path is a system directory (e.g. C:\\Windows\\Temp),
+        falls back to safe permanent deletion of the unlocked temporary files.
+        Returns: (freed_any, errors, actual_freed_bytes)
+        """
+        freed_any = False
+        errors = 0
+        actual_freed = 0
         try:
             with os.scandir(dir_path) as entries:
                 children = [os.path.normpath(e.path) for e in entries]
         except (PermissionError, FileNotFoundError, OSError):
-            return False, 1
+            return False, 1, 0
 
         is_system = _is_system_path(dir_path)
 
         for child_path in children:
             trashed = False
+            child_sz = get_entry_size(child_path)
             try:
                 send2trash(child_path)
                 trashed = True
                 freed_any = True
+                actual_freed += child_sz
             except Exception:
                 trashed = False
 
@@ -291,12 +455,13 @@ class SafeCleaner:
                 if is_system or is_user_admin():
                     if cls._permanent_delete_entry(child_path):
                         freed_any = True
+                        actual_freed += child_sz
                     else:
                         errors += 1
                 else:
                     errors += 1
 
-        return freed_any, errors
+        return freed_any, errors, actual_freed
 
     @staticmethod
     def _permanent_delete_entry(path: str) -> bool:
@@ -341,11 +506,11 @@ class SafeCleaner:
             except Exception:
                 pass
 
-        # 2. Windows cmd rd /s /q or del /f /q fallback
+        # 2. Windows cmd rd /s /q or del /f /q fallback (safely quoted)
         try:
             if os.path.isdir(path):
                 subprocess.run(
-                    ["cmd.exe", "/c", "rd", "/s", "/q", path],
+                    ["cmd.exe", "/c", "rd", "/s", "/q", f'"{path}"'],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=15,
@@ -354,7 +519,7 @@ class SafeCleaner:
                 )
             else:
                 subprocess.run(
-                    ["cmd.exe", "/c", "del", "/f", "/q", "/a", path],
+                    ["cmd.exe", "/c", "del", "/f", "/q", "/a", f'"{path}"'],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     timeout=10,
@@ -366,14 +531,15 @@ class SafeCleaner:
         except Exception:
             pass
 
-        # 3. PowerShell Remove-Item fallback
+        # 3. PowerShell Remove-Item fallback (safely escaping single quotes)
         try:
+            escaped_path = path.replace("'", "''")
             subprocess.run(
                 [
                     "powershell",
                     "-NoProfile",
                     "-Command",
-                    f"Remove-Item -LiteralPath '{path}' -Recurse -Force -ErrorAction SilentlyContinue",
+                    f"Remove-Item -LiteralPath '{escaped_path}' -Recurse -Force -ErrorAction SilentlyContinue",
                 ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,

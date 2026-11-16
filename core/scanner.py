@@ -12,6 +12,7 @@ from core.utils import (
     expand_home,
     fast_dir_size,
     get_entry_size,
+    get_user_downloads_dir,
     get_windows_trash_size,
     is_user_admin,
 )
@@ -148,6 +149,12 @@ class SystemDataScanner:
                 "Archivos `.dmp` pesados creados cuando un programa se cierra por error. 100% seguro borrar.",
             ),
             (
+                "Archivos de Minivolcado de Fallos (Minidump)",
+                r"%WINDIR%\Minidump",
+                "Diagnóstico / BSOD",
+                "Archivos de volcado generados tras un error de pantalla azul (BSOD). 100% seguro borrar.",
+            ),
+            (
                 "Informes de Errores de Windows (WER)",
                 r"%LOCALAPPDATA%\Microsoft\Windows\WER",
                 "Registro (WER)",
@@ -188,6 +195,12 @@ class SystemDataScanner:
                 r"%WINDIR%\SoftwareDistribution\Download",
                 "Windows Update",
                 "Paquetes de actualización ya descargados por Windows Update. 100% seguro limpiar.",
+            ),
+            (
+                "Caché de Optimización de Distribución (DeliveryOptimization)",
+                r"%WINDIR%\SoftwareDistribution\DeliveryOptimization",
+                "Windows Update",
+                "Archivos descargados en caché por el servicio de entrega de actualizaciones (DoSvc). 100% seguro limpiar.",
             ),
             (
                 "Google Chrome — Caché Web Temporal",
@@ -232,6 +245,18 @@ class SystemDataScanner:
                 "Archivos web temporales de Brave Browser. No borra tus datos ni sesiones.",
             ),
             (
+                "Opera Browser — Caché Web Temporal",
+                r"%LOCALAPPDATA%\Opera Software\Opera Stable\Default\Cache",
+                "Navegador (Opera)",
+                "Archivos temporales web de Opera. No borra contraseñas ni sesiones.",
+            ),
+            (
+                "Opera GX — Caché Web Temporal",
+                r"%LOCALAPPDATA%\Opera Software\Opera GX Stable\Default\Cache",
+                "Navegador (Opera GX)",
+                "Archivos temporales web de Opera GX. No borra contraseñas ni sesiones.",
+            ),
+            (
                 "Antigravity — Caché de GPU y Código",
                 r"%APPDATA%\Antigravity\Cache",
                 "Antigravity Cache",
@@ -257,44 +282,165 @@ class SystemDataScanner:
             ),
         ]
 
-        total_targets = max(len(cache_targets), 1)
-        for idx, (label, raw_path, tag, desc) in enumerate(cache_targets):
-            if self._cancel_requested:
-                break
+        # Dynamically discover additional profiles (Profile 1, Profile 2, etc.) for Chrome & Edge
+        for browser_name, ud_path in [
+            ("Google Chrome", r"%LOCALAPPDATA%\Google\Chrome\User Data"),
+            ("Microsoft Edge", r"%LOCALAPPDATA%\Microsoft\Edge\User Data"),
+        ]:
+            full_ud = expand_home(ud_path)
+            if os.path.isdir(full_ud):
+                try:
+                    with os.scandir(full_ud) as it:
+                        for entry in it:
+                            if entry.is_dir(follow_symlinks=False) and entry.name.startswith("Profile "):
+                                p_cache = os.path.join(entry.path, "Cache")
+                                if os.path.isdir(p_cache):
+                                    cache_targets.append(
+                                        (
+                                            f"{browser_name} ({entry.name}) — Caché Web",
+                                            p_cache,
+                                            f"Navegador ({browser_name})",
+                                            f"Caché web temporal del perfil {entry.name}. No borra contraseñas ni sesiones.",
+                                        )
+                                    )
+                except Exception:
+                    pass
+
+        # Dynamically scan Firefox profile caches
+        ff_dir = expand_home(r"%LOCALAPPDATA%\Mozilla\Firefox\Profiles")
+        if os.path.isdir(ff_dir):
+            try:
+                with os.scandir(ff_dir) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False):
+                            c2 = os.path.join(entry.path, "cache2")
+                            if os.path.isdir(c2):
+                                cache_targets.append(
+                                    (
+                                        f"Mozilla Firefox ({entry.name}) — Caché Web",
+                                        c2,
+                                        "Navegador (Firefox)",
+                                        "Archivos temporales web de Firefox. No borra contraseñas ni sesiones.",
+                                    )
+                                )
+            except Exception:
+                pass
+
+        valid_targets = []
+        for label, raw_path, tag, desc in cache_targets:
             full_path = expand_home(raw_path)
-            if not os.path.isdir(full_path):
-                continue
-            if idx % 3 == 0:
-                report(f"Analizando {label}...", 0.16 + 0.16 * (idx / total_targets))
-            size = fast_dir_size(full_path, self.is_cancelled)
-            if size >= self.MIN_CACHE_LOG_BYTES:
-                badge = "🟢 100% Seguro borrar"
-                warn = None
-                target_desc = desc
-                if raw_path == r"%WINDIR%\SoftwareDistribution\Download":
-                    if not is_user_admin():
-                        badge = "🛡️ Requiere Administrador"
-                        warn = "Requiere ejecutar AERO-PC como Administrador para detener servicios y limpiar."
-                    else:
-                        badge = "🟢 100% Seguro borrar (Admin)"
-                        target_desc = "Paquetes de actualización ya descargados por Windows Update. Se detienen los servicios temporalmente para liberar el espacio."
+            if os.path.isdir(full_path):
+                valid_targets.append((label, full_path, raw_path, tag, desc))
+
+        def _measure_cache_target(target_tuple):
+            if self._cancel_requested:
+                return target_tuple, 0
+            label, full_path, _, _, _ = target_tuple
+            try:
+                return target_tuple, fast_dir_size(full_path, self.is_cancelled)
+            except Exception:
+                return target_tuple, 0
+
+        target_total = max(len(valid_targets), 1)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for idx, (target_tuple, size) in enumerate(pool.map(_measure_cache_target, valid_targets)):
+                if self._cancel_requested:
+                    break
+                label, full_path, raw_path, tag, desc = target_tuple
+                if idx % 3 == 0:
+                    report(f"Analizando {label}...", 0.16 + 0.16 * (idx / target_total))
+                if size >= self.MIN_CACHE_LOG_BYTES:
+                    badge = "🟢 100% Seguro borrar"
+                    warn = None
+                    target_desc = desc
+                    if (
+                        raw_path == r"%WINDIR%\SoftwareDistribution\Download"
+                        or raw_path == r"%WINDIR%\SoftwareDistribution\DeliveryOptimization"
+                        or raw_path.startswith(r"%WINDIR%")
+                    ):
+                        if not is_user_admin():
+                            badge = "🛡️ Requiere Administrador"
+                            warn = "Requiere ejecutar AERO-PC como Administrador para limpiar carpetas de sistema."
+                        else:
+                            badge = "🟢 100% Seguro borrar (Admin)"
+                    items.append(
+                        ScanItem(
+                            id=str(uuid.uuid4()),
+                            name=label,
+                            path=full_path,
+                            abbreviated_path=abbreviate_path(full_path),
+                            size_bytes=size,
+                            module=ModuleType.CACHES_LOGS,
+                            clean_strategy=CleanStrategy.DELETE_CONTENTS,
+                            safety_level=SafetyLevel.SAFE,
+                            safety_badge=badge,
+                            description=target_desc,
+                            warning_label=warn,
+                            category_tag=tag,
+                            selected=False,
+                        )
+                    )
+
+        # 3. Check CBS archived logs in C:\Windows\Logs\CBS
+        cbs_dir = expand_home(r"%WINDIR%\Logs\CBS")
+        if os.path.isdir(cbs_dir) and not self._cancel_requested:
+            cbs_bytes = 0
+            try:
+                with os.scandir(cbs_dir) as it:
+                    for entry in it:
+                        n = entry.name.lower()
+                        if n.startswith("cbspersist_") and (n.endswith(".log") or n.endswith(".cab")):
+                            cbs_bytes += get_entry_size(entry.path)
+            except Exception:
+                pass
+            if cbs_bytes >= self.MIN_CACHE_LOG_BYTES:
+                badge = "🟢 100% Seguro borrar" if is_user_admin() else "🛡️ Requiere Administrador"
+                warn = None if is_user_admin() else "Requiere ejecutar AERO-PC como Administrador para eliminar registros del sistema."
                 items.append(
                     ScanItem(
                         id=str(uuid.uuid4()),
-                        name=label,
-                        path=full_path,
-                        abbreviated_path=abbreviate_path(full_path),
-                        size_bytes=size,
+                        name="Registros Antiguos de Windows CBS (CbsPersist_*)",
+                        path=cbs_dir,
+                        abbreviated_path=abbreviate_path(cbs_dir),
+                        size_bytes=cbs_bytes,
                         module=ModuleType.CACHES_LOGS,
-                        clean_strategy=CleanStrategy.DELETE_CONTENTS,
+                        clean_strategy=CleanStrategy.DELETE_CBS_LOGS,
                         safety_level=SafetyLevel.SAFE,
                         safety_badge=badge,
-                        description=target_desc,
+                        description="Registros históricos archivados de mantenimiento de Windows (`CbsPersist_*.log`). Windows solo usa `CBS.log`; estos archivos antiguos son 100% seguros de eliminar.",
                         warning_label=warn,
-                        category_tag=tag,
+                        category_tag="Registros Sistema",
                         selected=False,
                     )
                 )
+
+        # 4. Check C:\Windows\MEMORY.DMP if present
+        mem_dmp = expand_home(r"%WINDIR%\MEMORY.DMP")
+        if os.path.isfile(mem_dmp) and not self._cancel_requested:
+            try:
+                sz = os.path.getsize(mem_dmp)
+                if sz >= self.MIN_CACHE_LOG_BYTES:
+                    badge = "🟢 100% Seguro borrar" if is_user_admin() else "🛡️ Requiere Administrador"
+                    warn = None if is_user_admin() else "Requiere ejecutar AERO-PC como Administrador para eliminar."
+                    items.append(
+                        ScanItem(
+                            id=str(uuid.uuid4()),
+                            name="Volcado Completo de Memoria (MEMORY.DMP)",
+                            path=mem_dmp,
+                            abbreviated_path=abbreviate_path(mem_dmp),
+                            size_bytes=sz,
+                            module=ModuleType.CACHES_LOGS,
+                            clean_strategy=CleanStrategy.DELETE_ITEM,
+                            safety_level=SafetyLevel.SAFE,
+                            safety_badge=badge,
+                            description="Volcado completo de la memoria RAM creado durante un fallo grave de Windows. 100% seguro borrar.",
+                            warning_label=warn,
+                            category_tag="Diagnóstico / Dump",
+                            selected=False,
+                        )
+                    )
+            except Exception:
+                pass
 
         return items
 
@@ -654,7 +800,7 @@ class SystemDataScanner:
     ) -> tuple[list[ScanItem], list[str]]:
         """Module 4: Scans ~/Downloads for files > 250 MB, checks C:\\Windows.old, and inspects Volume Shadow Copies."""
         items: list[ScanItem] = []
-        downloads_dir = expand_home("~/Downloads")
+        downloads_dir = get_user_downloads_dir()
 
         if os.path.isdir(downloads_dir) and not self._cancel_requested:
             try:
@@ -742,37 +888,45 @@ class SystemDataScanner:
         """Module 5: Scans Windows Startup folder, orphaned background updaters, and Explorer caches."""
         items: list[ScanItem] = []
 
-        # 1. User Startup Folder (%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup)
-        startup_dir = expand_home(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup")
-        if os.path.isdir(startup_dir) and not self._cancel_requested:
-            try:
-                with os.scandir(startup_dir) as entries:
-                    for entry in entries:
-                        if entry.name.lower() == "desktop.ini" or entry.is_symlink():
-                            continue
-                        res = self.app_detector.inspect_startup_shortcut(entry.path)
-                        if res is not None:
-                            safety_level, badge, desc, warning = res
-                            size = get_entry_size(entry.path)
-                            items.append(
-                                ScanItem(
-                                    id=str(uuid.uuid4()),
-                                    name=f"Inicio Automático: {entry.name}",
-                                    path=entry.path,
-                                    abbreviated_path=abbreviate_path(entry.path),
-                                    size_bytes=max(size, 4096),
-                                    module=ModuleType.OPTIMIZATION,
-                                    clean_strategy=CleanStrategy.DELETE_ITEM,
-                                    safety_level=safety_level,
-                                    safety_badge=badge,
-                                    description=desc,
-                                    warning_label=warning,
-                                    category_tag="Arranque Windows (RAM)",
-                                    selected=False,
+        # 1. Startup Folders: User (%APPDATA%\...\Startup) & Machine (%PROGRAMDATA%\...\Startup)
+        startup_targets = [
+            (expand_home(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"), "Usuario"),
+            (expand_home(r"%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs\Startup"), "Equipo"),
+        ]
+        seen_startup_names = set()
+        for startup_dir, scope in startup_targets:
+            if os.path.isdir(startup_dir) and not self._cancel_requested:
+                try:
+                    with os.scandir(startup_dir) as entries:
+                        for entry in entries:
+                            if entry.name.lower() == "desktop.ini" or entry.is_symlink():
+                                continue
+                            if entry.name.lower() in seen_startup_names:
+                                continue
+                            seen_startup_names.add(entry.name.lower())
+                            res = self.app_detector.inspect_startup_shortcut(entry.path)
+                            if res is not None:
+                                safety_level, badge, desc, warning = res
+                                size = get_entry_size(entry.path)
+                                items.append(
+                                    ScanItem(
+                                        id=str(uuid.uuid4()),
+                                        name=f"Inicio Automático ({scope}): {entry.name}",
+                                        path=entry.path,
+                                        abbreviated_path=abbreviate_path(entry.path),
+                                        size_bytes=max(size, 4096),
+                                        module=ModuleType.OPTIMIZATION,
+                                        clean_strategy=CleanStrategy.DELETE_ITEM,
+                                        safety_level=safety_level,
+                                        safety_badge=badge,
+                                        description=desc,
+                                        warning_label=warning,
+                                        category_tag="Arranque Windows (RAM)",
+                                        selected=False,
+                                    )
                                 )
-                            )
-            except (PermissionError, FileNotFoundError, OSError):
-                pass
+                except (PermissionError, FileNotFoundError, OSError):
+                    pass
 
         # 2. Check leftover GoogleUpdate if Chrome is not installed
         google_update_dir = expand_home(r"%LOCALAPPDATA%\Google\Update")
@@ -820,7 +974,7 @@ class SystemDataScanner:
                         abbreviated_path=abbreviate_path(explorer_dir),
                         size_bytes=thumb_bytes,
                         module=ModuleType.OPTIMIZATION,
-                        clean_strategy=CleanStrategy.DELETE_CONTENTS,
+                        clean_strategy=CleanStrategy.DELETE_THUMBCACHE,
                         safety_level=SafetyLevel.SAFE,
                         safety_badge="🟢 100% Seguro borrar",
                         description="Bases de datos de miniaturas de carpetas antiguas del Explorador de Windows. Se regeneran solas.",

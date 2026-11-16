@@ -65,9 +65,9 @@ class ConfirmTrashDialog(ctk.CTkToplevel):
         self.grab_set()
 
         self.update_idletasks()
-        x = parent.winfo_x() + (parent.winfo_width() // 2) - 245
-        y = parent.winfo_y() + (parent.winfo_height() // 2) - (height // 2)
-        self.geometry(f"+{max(x, 100)}+{max(y, 100)}")
+        x = parent.winfo_x() + (parent.winfo_width() - 490) // 2
+        y = parent.winfo_y() + (parent.winfo_height() - height) // 2
+        self.geometry(f"+{x}+{y}")
 
         self.on_confirm = on_confirm
 
@@ -177,9 +177,9 @@ class ConfirmAdminElevationDialog(ctk.CTkToplevel):
         self.grab_set()
 
         self.update_idletasks()
-        x = parent.winfo_x() + (parent.winfo_width() // 2) - 255
-        y = parent.winfo_y() + (parent.winfo_height() // 2) - (height // 2)
-        self.geometry(f"+{max(x, 100)}+{max(y, 100)}")
+        x = parent.winfo_x() + (parent.winfo_width() - 510) // 2
+        y = parent.winfo_y() + (parent.winfo_height() - height) // 2
+        self.geometry(f"+{x}+{y}")
 
         container = ctk.CTkFrame(self, fg_color="transparent")
         container.pack(fill="both", expand=True, padx=24, pady=20)
@@ -258,9 +258,9 @@ class ConfirmEmptyTrashDialog(ctk.CTkToplevel):
         self.grab_set()
 
         self.update_idletasks()
-        x = parent.winfo_x() + (parent.winfo_width() // 2) - 230
-        y = parent.winfo_y() + (parent.winfo_height() // 2) - 118
-        self.geometry(f"+{max(x, 100)}+{max(y, 100)}")
+        x = parent.winfo_x() + (parent.winfo_width() - 460) // 2
+        y = parent.winfo_y() + (parent.winfo_height() - 235) // 2
+        self.geometry(f"+{x}+{y}")
 
         self.on_confirm = on_confirm
 
@@ -368,6 +368,7 @@ class AeroSystemCleanerApp(ctk.CTk):
         self._font_size_val = ctk.CTkFont(family=FONT_DISPLAY, size=15, weight="bold")
 
         self._build_layout()
+        self.protocol("WM_DELETE_WINDOW", self._on_app_close)
         self._poll_ui_queue()
         # Load initial RAM & Boot Telemetry in background
         self._refresh_ram_data_async(render_when_done=False)
@@ -779,10 +780,23 @@ class AeroSystemCleanerApp(ctk.CTk):
             "o haz clic en «🚀 6. Monitor y Turbo RAM» en el menú izquierdo para optimizar tu RAM en tiempo real."
         )
 
+    def _on_app_close(self) -> None:
+        try:
+            self.scanner.cancel()
+        except Exception:
+            pass
+        self.destroy()
+
     # -------------------------------------------------------------------------
     # Threading & Asynchronous Queue Communication
     # -------------------------------------------------------------------------
     def _poll_ui_queue(self) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+
         latest_progress: Optional[tuple[str, float]] = None
         try:
             while True:
@@ -1445,8 +1459,11 @@ class AeroSystemCleanerApp(ctk.CTk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _render_optimization_banner(self, parent: ctk.CTkScrollableFrame) -> None:
-        report = self.boot_report or BootDiagnostics.run_diagnostics()
-        self.boot_report = report
+        if self.boot_report is None:
+            self._render_empty_state("Analizando cronómetro de arranque, servicios y programas de inicio...")
+            self._refresh_boot_diagnostics_async(render_when_done=True)
+            return
+        report = self.boot_report
 
         if report.overall_status == "green":
             accent = COLOR_SUCCESS_GREEN

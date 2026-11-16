@@ -31,9 +31,71 @@ class _SHQUERYRBINFO(ctypes.Structure):
     ]
 
 
+if os.name == "nt":
+    _kernel32 = ctypes.windll.kernel32
+    _GetCompressedFileSizeW = _kernel32.GetCompressedFileSizeW
+    _GetCompressedFileSizeW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+    _GetCompressedFileSizeW.restype = wintypes.DWORD
+    _GetLastError = ctypes.GetLastError
+
+    _shell32 = ctypes.windll.shell32
+    _SHQueryRecycleBinW = _shell32.SHQueryRecycleBinW
+    _SHQueryRecycleBinW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_SHQUERYRBINFO)]
+    _SHQueryRecycleBinW.restype = wintypes.HRESULT
+
+    _SHEmptyRecycleBinW = _shell32.SHEmptyRecycleBinW
+    _SHEmptyRecycleBinW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.DWORD]
+    _SHEmptyRecycleBinW.restype = wintypes.HRESULT
+else:
+    _GetCompressedFileSizeW = None
+    _GetLastError = None
+    _SHQueryRecycleBinW = None
+    _SHEmptyRecycleBinW = None
+
+
 @functools.lru_cache(maxsize=1)
 def _get_user_home() -> str:
     return os.path.normpath(os.path.expanduser("~"))
+
+
+@functools.lru_cache(maxsize=1)
+def get_user_desktop_dir() -> str:
+    """Returns the true user Desktop directory path, resolving OneDrive or Spanish Windows shell paths."""
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        ) as k:
+            val, _ = winreg.QueryValueEx(k, "Desktop")
+            exp = os.path.normpath(os.path.expandvars(str(val)))
+            if os.path.isdir(exp):
+                return exp
+    except Exception:
+        pass
+    return expand_home("~/Desktop")
+
+
+@functools.lru_cache(maxsize=1)
+def get_user_downloads_dir() -> str:
+    """Returns the true user Downloads directory path, resolving OneDrive or custom shell paths."""
+    try:
+        import winreg
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+        ) as k:
+            for key_name in ["{374DE290-123F-4565-9164-39C4925E467B}", "{7D83EE9B-2244-4E70-B1F5-5393042AF1E4}"]:
+                try:
+                    val, _ = winreg.QueryValueEx(k, key_name)
+                    exp = os.path.normpath(os.path.expandvars(str(val)))
+                    if os.path.isdir(exp):
+                        return exp
+                except OSError:
+                    continue
+    except Exception:
+        pass
+    return expand_home("~/Downloads")
 
 
 def expand_home(path: str) -> str:
@@ -141,8 +203,13 @@ def get_gpu_info() -> tuple[str, int]:
                             for vname in ["HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"]:
                                 try:
                                     v, _ = winreg.QueryValueEx(sk, vname)
-                                    if int(v) > 0:
-                                        vram = int(v)
+                                    val = 0
+                                    if isinstance(v, (bytes, bytearray)):
+                                        val = int.from_bytes(v, "little")
+                                    else:
+                                        val = int(v)
+                                    if val > 0:
+                                        vram = val
                                         break
                                 except Exception:
                                     pass
@@ -165,13 +232,13 @@ def _get_ntfs_physical_file_size(path: str, st: os.stat_result) -> int:
     if attrs & (FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE):
         return 0
 
-    if os.name == "nt" and ((attrs & FILE_ATTRIBUTE_SPARSE_FILE) or st.st_size >= 32 * 1024 * 1024):
+    if _GetCompressedFileSizeW and ((attrs & FILE_ATTRIBUTE_SPARSE_FILE) or st.st_size >= 32 * 1024 * 1024):
         try:
             high_dword = wintypes.DWORD(0)
-            low_dword = ctypes.windll.kernel32.GetCompressedFileSizeW(
-                ctypes.c_wchar_p(path), ctypes.byref(high_dword)
+            low_dword = _GetCompressedFileSizeW(
+                path, ctypes.byref(high_dword)
             )
-            if low_dword != 0xFFFFFFFF or ctypes.GetLastError() == 0:
+            if low_dword != 0xFFFFFFFF or (_GetLastError and _GetLastError() == 0):
                 return (high_dword.value << 32) + low_dword
         except Exception:
             pass
@@ -227,13 +294,13 @@ def get_entry_size(path: str, cancel_check: Optional[Callable[[], bool]] = None)
 
 def get_windows_trash_size() -> int:
     """Calculates the current physical size of the Windows Recycle Bin via SHQueryRecycleBinW."""
-    if os.name != "nt":
+    if os.name != "nt" or not _SHQueryRecycleBinW:
         return 0
     try:
         rb_info = _SHQUERYRBINFO()
         rb_info.cbSize = ctypes.sizeof(_SHQUERYRBINFO)
         # Passing None queries the aggregated Recycle Bin across all local drives
-        res = ctypes.windll.shell32.SHQueryRecycleBinW(None, ctypes.byref(rb_info))
+        res = _SHQueryRecycleBinW(None, ctypes.byref(rb_info))
         if res == 0 and rb_info.i64Size >= 0:
             return int(rb_info.i64Size)
     except Exception:
@@ -262,15 +329,16 @@ def empty_windows_trash() -> tuple[bool, str]:
         return True, "La Papelera de reciclaje ya está vacía."
 
     # Flags: SHERB_NOCONFIRMATION (0x1) | SHERB_NOPROGRESSUI (0x2) | SHERB_NOSOUND (0x4) = 0x7
-    try:
-        res = ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, 0x00000007)
-        if res == 0 or get_windows_trash_size() == 0:
-            return (
-                True,
-                "Papelera de reciclaje vaciada correctamente. El espacio ya está libre en tu disco NTFS.",
-            )
-    except Exception:
-        pass
+    if _SHEmptyRecycleBinW:
+        try:
+            res = _SHEmptyRecycleBinW(None, None, 0x00000007)
+            if res == 0 or get_windows_trash_size() == 0:
+                return (
+                    True,
+                    "Papelera de reciclaje vaciada correctamente. El espacio ya está libre en tu disco NTFS.",
+                )
+        except Exception:
+            pass
 
     # Fallback via PowerShell Clear-RecycleBin
     try:

@@ -24,6 +24,8 @@ class CleanStrategy(Enum):
     """
     DELETE_ITEM = "delete_item"
     DELETE_CONTENTS = "delete_contents"
+    DELETE_THUMBCACHE = "delete_thumbcache"
+    DELETE_CBS_LOGS = "delete_cbs_logs"
 
 
 class SafetyLevel(Enum):
