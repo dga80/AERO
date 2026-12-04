@@ -1,6 +1,7 @@
 import queue
 import threading
 from datetime import datetime
+from tkinter import filedialog
 from typing import Callable, Optional
 import customtkinter as ctk
 
@@ -9,6 +10,17 @@ from core.cleaner import CleanResult, SafeCleaner
 from core.models import ModuleType, SafetyLevel, ScanItem, ScanSummary
 from core.ram_optimizer import AppRamGroup, RamHealthSnapshot, RamOptimizer
 from core.scanner import SystemDataScanner
+from core.security_scanner import (
+    SecurityEngineStatus,
+    SecurityScanReport,
+    ThreatFinding,
+    get_engine_status,
+    ignore_finding_path,
+    install_clamav_with_brew,
+    run_security_scan,
+    trash_threat_file,
+    update_virus_database,
+)
 from core.utils import (
     empty_macos_trash,
     format_size,
@@ -264,6 +276,10 @@ class AeroSystemCleanerApp(ctk.CTk):
         self.ram_health: Optional[RamHealthSnapshot] = None
         self.ram_groups: list[AppRamGroup] = []
         self.boot_report: Optional[BootProfileReport] = None
+        self.security_status: Optional[SecurityEngineStatus] = None
+        self.security_report: Optional[SecurityScanReport] = None
+        self.security_busy: bool = False
+        self.security_cancel_event: Optional[threading.Event] = None
 
         self.active_filter: ModuleType = ModuleType.ALL
         self.checkbox_vars: dict[str, ctk.BooleanVar] = {}
@@ -272,10 +288,11 @@ class AeroSystemCleanerApp(ctk.CTk):
 
         self._build_layout()
         self._poll_ui_queue()
-        # Load initial Trash, RAM & Boot Telemetry in background
+        # Load initial Trash, RAM, Boot & Security Status in background
         self._update_trash_card_ui(get_macos_trash_size())
         self._refresh_ram_data_async(render_when_done=False)
         self._refresh_boot_diagnostics_async(render_when_done=False)
+        self._refresh_security_status_async(render_when_done=False)
 
     # -------------------------------------------------------------------------
     # Layout Construction
@@ -384,6 +401,7 @@ class AeroSystemCleanerApp(ctk.CTk):
             (ModuleType.DOWNLOADS_TM, "📥 4. Descargas y Time Machine"),
             (ModuleType.OPTIMIZATION, "⚡ 5. Arranque y Optimización"),
             (ModuleType.RAM_MONITOR, "🚀 6. Monitor RAM, CPU y GPU"),
+            (ModuleType.SECURITY, "🛡️ 7. Escáner Antivirus"),
         ]
 
         for mod, title in modules_meta:
@@ -719,6 +737,64 @@ class AeroSystemCleanerApp(ctk.CTk):
                     self.progress_bar.set(1.0)
                     if should_render and self.active_filter == ModuleType.OPTIMIZATION:
                         self._render_results_list()
+                elif msg_type == "SECURITY_STATUS_READY":
+                    status_obj, should_render = payload
+                    self.security_status = status_obj
+                    self._update_security_sidebar_badge()
+                    if should_render and self.active_filter == ModuleType.SECURITY:
+                        self._render_results_list()
+                elif msg_type == "SECURITY_OP_DONE":
+                    ok, msg, status_obj = payload
+                    self.security_busy = False
+                    self.security_cancel_event = None
+                    self.security_status = status_obj
+                    self._update_security_sidebar_badge()
+                    self.status_label.configure(
+                        text=f"{'✓' if ok else '⚠️'} {msg}",
+                        text_color=COLOR_SUCCESS_GREEN if ok else COLOR_WARNING_AMBER,
+                    )
+                    self.progress_bar.set(1.0 if ok else 0.0)
+                    if self.active_filter == ModuleType.SECURITY:
+                        self._render_results_list()
+                elif msg_type == "SECURITY_SCAN_DONE":
+                    report, status_obj = payload
+                    self.security_busy = False
+                    self.security_cancel_event = None
+                    self.security_report = report
+                    self.security_status = status_obj
+                    self._update_security_sidebar_badge()
+                    if report.error_message:
+                        self.status_label.configure(
+                            text=f"⚠️ {report.error_message}",
+                            text_color=COLOR_WARNING_AMBER,
+                        )
+                        self.progress_bar.set(0.0)
+                    elif report.cancelled:
+                        self.status_label.configure(
+                            text="⏹ Escaneo de seguridad cancelado por el usuario.",
+                            text_color=COLOR_TEXT_SECONDARY,
+                        )
+                        self.progress_bar.set(0.0)
+                    elif report.findings:
+                        self.status_label.configure(
+                            text=(
+                                f"⚠️ {len(report.findings)} alerta(s) detectada(s) en {report.duration_sec}s "
+                                f"({report.files_scanned} archivos analizados)."
+                            ),
+                            text_color=COLOR_DANGER_RED,
+                        )
+                        self.progress_bar.set(1.0)
+                    else:
+                        self.status_label.configure(
+                            text=(
+                                f"✓ Equipo limpio: 0 amenazas en {report.files_scanned} archivos "
+                                f"({report.duration_sec}s)."
+                            ),
+                            text_color=COLOR_SUCCESS_GREEN,
+                        )
+                        self.progress_bar.set(1.0)
+                    if self.active_filter == ModuleType.SECURITY:
+                        self._render_results_list()
         except queue.Empty:
             pass
         finally:
@@ -790,7 +866,7 @@ class AeroSystemCleanerApp(ctk.CTk):
         self.is_busy = False
         self.scan_btn.configure(state="normal", text="🔍 Analizar Datos del Sistema")
 
-        self.all_items = summary.items
+        self.all_items = [i for i in summary.items if i.safety_level != SafetyLevel.INSTALLED_APP]
         self.tm_snapshots = summary.tm_snapshots
         self.trash_bytes = summary.trash_bytes
         self.checkbox_vars.clear()
@@ -804,7 +880,7 @@ class AeroSystemCleanerApp(ctk.CTk):
         self.safe_reclaim_label.configure(text=f"🟢 100% Seguro limpiar: {format_size(safe_total)}")
 
         for mod, badge in self.nav_badges.items():
-            if mod == ModuleType.RAM_MONITOR:
+            if mod in (ModuleType.RAM_MONITOR, ModuleType.SECURITY):
                 continue
             mod_bytes = summary.module_bytes.get(mod, 0)
             badge.configure(text=format_size(mod_bytes))
@@ -907,13 +983,16 @@ class AeroSystemCleanerApp(ctk.CTk):
             self._refresh_ram_data_async(render_when_done=True)
         elif module == ModuleType.OPTIMIZATION:
             self._refresh_boot_diagnostics_async(render_when_done=True)
+        elif module == ModuleType.SECURITY:
+            self._refresh_security_status_async(render_when_done=True)
         else:
             self._render_results_list()
 
     def _get_filtered_items(self) -> list[ScanItem]:
+        valid_items = [i for i in self.all_items if i.safety_level != SafetyLevel.INSTALLED_APP]
         if self.active_filter == ModuleType.ALL:
-            return self.all_items
-        return [i for i in self.all_items if i.module == self.active_filter]
+            return valid_items
+        return [i for i in valid_items if i.module == self.active_filter]
 
     def _render_empty_state(self, message: str) -> None:
         for widget in self.results_scroll.winfo_children():
@@ -935,6 +1014,11 @@ class AeroSystemCleanerApp(ctk.CTk):
         # Special Dedicated View for Module 6: Monitor y Turbo RAM
         if self.active_filter == ModuleType.RAM_MONITOR:
             self._render_ram_monitor_view()
+            return
+
+        # Special Dedicated View for Module 7: Escáner Antivirus y Seguridad
+        if self.active_filter == ModuleType.SECURITY:
+            self._render_security_view()
             return
 
         filtered = self._get_filtered_items()
@@ -1341,6 +1425,610 @@ class AeroSystemCleanerApp(ctk.CTk):
             self.ui_queue.put(("RAM_DATA_READY", (health, groups, True, msg)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    # -------------------------------------------------------------------------
+    # Module 7: Antivirus & macOS Security Scanner View
+    # -------------------------------------------------------------------------
+    def _update_security_sidebar_badge(self) -> None:
+        badge = self.nav_badges.get(ModuleType.SECURITY)
+        if not badge:
+            return
+        if self.security_report and self.security_report.findings:
+            active_findings = [f for f in self.security_report.findings if not f.trashed]
+            if active_findings:
+                badge.configure(
+                    text=f"⚠️ {len(active_findings)}",
+                    text_color=COLOR_DANGER_RED,
+                )
+                return
+        if not self.security_status:
+            badge.configure(text="...", text_color=COLOR_TEXT_SECONDARY)
+            return
+        if not self.security_status.clamav_installed:
+            badge.configure(text="Sin motor", text_color=COLOR_WARNING_AMBER)
+        elif not self.security_status.db_ready:
+            badge.configure(text="Sin DB", text_color=COLOR_WARNING_AMBER)
+        else:
+            badge.configure(text="Listo", text_color=COLOR_SUCCESS_GREEN)
+
+    def _refresh_security_status_async(self, render_when_done: bool = True) -> None:
+        def worker() -> None:
+            status_obj = get_engine_status()
+            self.ui_queue.put(("SECURITY_STATUS_READY", (status_obj, render_when_done)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _install_clamav_async(self) -> None:
+        if self.security_busy:
+            return
+        self.security_busy = True
+        self.security_cancel_event = threading.Event()
+        self.status_label.configure(
+            text="⬇️ Instalando ClamAV vía Homebrew y descargando firmas...",
+            text_color=COLOR_ACCENT_BLUE,
+        )
+        self.progress_bar.set(0.1)
+        if self.active_filter == ModuleType.SECURITY:
+            self._render_results_list()
+
+        def progress_cb(text: str, val: float) -> None:
+            self.ui_queue.put(("PROGRESS", (text, val)))
+
+        def worker() -> None:
+            ok, msg = install_clamav_with_brew(
+                progress_cb=progress_cb,
+                cancel_event=self.security_cancel_event,
+            )
+            status_obj = get_engine_status()
+            self.ui_queue.put(("SECURITY_OP_DONE", (ok, msg, status_obj)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_virus_db_async(self) -> None:
+        if self.security_busy:
+            return
+        self.security_busy = True
+        self.security_cancel_event = threading.Event()
+        self.status_label.configure(
+            text="🔄 Actualizando base de datos de firmas de virus y troyanos...",
+            text_color=COLOR_ACCENT_BLUE,
+        )
+        self.progress_bar.set(0.15)
+        if self.active_filter == ModuleType.SECURITY:
+            self._render_results_list()
+
+        def progress_cb(text: str, val: float) -> None:
+            self.ui_queue.put(("PROGRESS", (text, val)))
+
+        def worker() -> None:
+            ok, msg = update_virus_database(
+                progress_cb=progress_cb,
+                cancel_event=self.security_cancel_event,
+            )
+            status_obj = get_engine_status()
+            self.ui_queue.put(("SECURITY_OP_DONE", (ok, msg, status_obj)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _run_security_scan_async(
+        self,
+        mode: str,
+        targets: Optional[list[str]] = None,
+        include_macos_audit: bool = True,
+    ) -> None:
+        if self.security_busy:
+            return
+        self.security_busy = True
+        self.security_cancel_event = threading.Event()
+        self.status_label.configure(
+            text=f"🛡️ Iniciando {mode}...",
+            text_color=COLOR_ACCENT_BLUE,
+        )
+        self.progress_bar.set(0.05)
+        if self.active_filter == ModuleType.SECURITY:
+            self._render_results_list()
+
+        def progress_cb(text: str, val: float) -> None:
+            self.ui_queue.put(("PROGRESS", (text, val)))
+
+        def worker() -> None:
+            report = run_security_scan(
+                mode=mode,
+                targets=targets,
+                include_macos_audit=include_macos_audit,
+                progress_cb=progress_cb,
+                cancel_event=self.security_cancel_event,
+            )
+            status_obj = get_engine_status()
+            self.ui_queue.put(("SECURITY_SCAN_DONE", (report, status_obj)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _pick_and_scan_custom_target(self) -> None:
+        if self.security_busy:
+            return
+        selected_dir = filedialog.askdirectory(
+            title="Selecciona la carpeta a escanear contra virus y troyanos"
+        )
+        if not selected_dir:
+            return
+        self._run_security_scan_async(
+            mode=f"Escaneo de Carpeta ({selected_dir.split('/')[-1] or selected_dir})",
+            targets=[selected_dir],
+            include_macos_audit=False,
+        )
+
+    def _cancel_security_task(self) -> None:
+        if self.security_cancel_event:
+            self.security_cancel_event.set()
+            self.status_label.configure(
+                text="⏳ Deteniendo operación de seguridad...",
+                text_color=COLOR_WARNING_AMBER,
+            )
+
+    def _trash_security_finding(self, finding: ThreatFinding) -> None:
+        ok, msg = trash_threat_file(finding.path)
+        if ok:
+            finding.trashed = True
+            self._update_trash_card_ui(get_macos_trash_size())
+            self._update_security_sidebar_badge()
+            self.status_label.configure(text=f"✓ {msg}", text_color=COLOR_SUCCESS_GREEN)
+            if self.active_filter == ModuleType.SECURITY:
+                self._render_results_list()
+        else:
+            self.status_label.configure(text=f"⚠️ {msg}", text_color=COLOR_WARNING_AMBER)
+
+    def _ignore_security_finding(self, finding: ThreatFinding) -> None:
+        ok, msg = ignore_finding_path(finding.path)
+        if ok:
+            finding.trashed = True
+            self._update_security_sidebar_badge()
+            self.status_label.configure(text=f"✓ {msg}", text_color=COLOR_SUCCESS_GREEN)
+            if self.active_filter == ModuleType.SECURITY:
+                self._render_results_list()
+        else:
+            self.status_label.configure(text=f"⚠️ {msg}", text_color=COLOR_WARNING_AMBER)
+
+    def _auto_fix_recommended_findings(self) -> None:
+        if not self.security_report:
+            return
+        targets = [
+            f
+            for f in self.security_report.findings
+            if not f.trashed and f.can_trash and f.recommendation in ("delete", "disable")
+        ]
+        if not targets:
+            return
+        fixed = 0
+        failed = 0
+        for f in targets:
+            ok, _ = trash_threat_file(f.path)
+            if ok:
+                f.trashed = True
+                fixed += 1
+            else:
+                failed += 1
+        self._update_trash_card_ui(get_macos_trash_size())
+        self._update_security_sidebar_badge()
+        if failed == 0:
+            self.status_label.configure(
+                text=f"✓ Solucionado automáticamente: {fixed} amenaza(s) movida(s) a la Papelera.",
+                text_color=COLOR_SUCCESS_GREEN,
+            )
+        else:
+            self.status_label.configure(
+                text=f"⚠️ {fixed} solucionada(s), {failed} no se pudieron mover (revisa permisos).",
+                text_color=COLOR_WARNING_AMBER,
+            )
+        if self.active_filter == ModuleType.SECURITY:
+            self._render_results_list()
+
+    def _render_security_view(self) -> None:
+        status_obj = self.security_status or get_engine_status()
+        self.security_status = status_obj
+
+        active_findings = (
+            [f for f in self.security_report.findings if not f.trashed]
+            if self.security_report
+            else []
+        )
+        if self.security_report:
+            self.count_label.configure(
+                text=f"{len(active_findings)} alerta(s) activa(s) • {self.security_report.files_scanned} archivos analizados"
+            )
+        else:
+            self.count_label.configure(text="Escáner Antivirus y Auditoría macOS")
+
+        # Determine Hero Accent
+        if active_findings:
+            accent = COLOR_DANGER_RED
+            bg_tint = "#361918"
+            hero_title = f"⚠️ {len(active_findings)} Posible(s) Amenaza(s) Detectada(s)"
+        elif status_obj.clamav_installed and status_obj.db_ready:
+            accent = COLOR_SUCCESS_GREEN
+            bg_tint = "#162920"
+            hero_title = "🛡️ Motor Antivirus ClamAV + Auditoría macOS Listos"
+        else:
+            accent = COLOR_WARNING_AMBER
+            bg_tint = "#302310"
+            hero_title = (
+                "⚙️ Motor ClamAV no instalado (Auditoría macOS disponible)"
+                if not status_obj.clamav_installed
+                else "📥 Base de datos de firmas pendiente de descarga"
+            )
+
+        # Hero Card
+        hero = ctk.CTkFrame(
+            self.results_scroll,
+            fg_color=bg_tint,
+            corner_radius=12,
+            border_width=1,
+            border_color=accent,
+        )
+        hero.pack(fill="x", padx=8, pady=(6, 10))
+
+        top_row = ctk.CTkFrame(hero, fg_color="transparent")
+        top_row.pack(fill="x", padx=16, pady=(14, 8))
+
+        left_info = ctk.CTkFrame(top_row, fg_color="transparent")
+        left_info.pack(side="left", fill="x", expand=True)
+
+        ctk.CTkLabel(
+            left_info,
+            text="PROTECCIÓN CONTRA VIRUS, TROYANOS Y PERSISTENCIA MACOS",
+            font=ctk.CTkFont(family="SF Pro Text", size=11, weight="bold"),
+            text_color=COLOR_TEXT_SECONDARY,
+            anchor="w",
+        ).pack(fill="x")
+
+        ctk.CTkLabel(
+            left_info,
+            text=hero_title,
+            font=ctk.CTkFont(family="SF Pro Display", size=19, weight="bold"),
+            text_color=accent,
+            anchor="w",
+        ).pack(fill="x", pady=(2, 2))
+
+        if status_obj.clamav_installed:
+            db_info = (
+                f"Base de datos: {status_obj.db_files_count} archivo(s) ({format_size(status_obj.db_total_size_bytes)}) "
+                f"• Última actualización: {status_obj.db_last_updated}"
+                if status_obj.db_ready
+                else "Base de datos vacía. Pulsa «Actualizar Base de Datos» para descargar firmas oficiales."
+            )
+        else:
+            db_info = (
+                "ClamAV permite detectar virus y troyanos con firmas actualizables. "
+                + ("Pulsa «Instalar ClamAV + DB» para configurarlo con Homebrew." if status_obj.brew_path else "Instala Homebrew o ClamAV para habilitar el escaneo por firmas.")
+            )
+
+        ctk.CTkLabel(
+            left_info,
+            text=db_info,
+            font=ctk.CTkFont(family="SF Pro Text", size=12),
+            text_color=COLOR_TEXT_PRIMARY,
+            anchor="w",
+            wraplength=540,
+            justify="left",
+        ).pack(fill="x", pady=(2, 0))
+
+        # Right Action Button in Hero (Install or Update DB)
+        if self.security_busy:
+            ctk.CTkButton(
+                top_row,
+                text="⏹ Detener",
+                width=120,
+                height=36,
+                corner_radius=8,
+                font=ctk.CTkFont(family="SF Pro Text", size=12, weight="bold"),
+                fg_color=COLOR_DANGER_RED,
+                hover_color=COLOR_DANGER_RED_HOVER,
+                command=self._cancel_security_task,
+            ).pack(side="right", padx=(12, 0))
+        elif not status_obj.clamav_installed:
+            ctk.CTkButton(
+                top_row,
+                text="⬇️ Instalar ClamAV + DB",
+                width=175,
+                height=36,
+                corner_radius=8,
+                font=ctk.CTkFont(family="SF Pro Text", size=12, weight="bold"),
+                fg_color=COLOR_ACCENT_BLUE,
+                hover_color=COLOR_ACCENT_BLUE_HOVER,
+                state="normal" if status_obj.brew_path else "disabled",
+                command=self._install_clamav_async,
+            ).pack(side="right", padx=(12, 0))
+        else:
+            ctk.CTkButton(
+                top_row,
+                text="🔄 Actualizar Base de Datos",
+                width=190,
+                height=36,
+                corner_radius=8,
+                font=ctk.CTkFont(family="SF Pro Text", size=12, weight="bold"),
+                fg_color=COLOR_ACCENT_BLUE,
+                hover_color=COLOR_ACCENT_BLUE_HOVER,
+                command=self._update_virus_db_async,
+            ).pack(side="right", padx=(12, 0))
+
+        # Scan Actions Bar
+        actions_card = ctk.CTkFrame(
+            self.results_scroll,
+            fg_color=COLOR_BG_CARD,
+            corner_radius=12,
+            border_width=1,
+            border_color=COLOR_BORDER,
+        )
+        actions_card.pack(fill="x", padx=8, pady=(0, 12))
+
+        actions_inner = ctk.CTkFrame(actions_card, fg_color="transparent")
+        actions_inner.pack(fill="x", padx=14, pady=12)
+
+        can_clamscan = (not self.security_busy) and status_obj.clamav_installed and status_obj.db_ready
+        can_audit = not self.security_busy
+
+        ctk.CTkButton(
+            actions_inner,
+            text="⚡ Escaneo Rápido (Descargas, Escritorio y Arranque)",
+            height=36,
+            corner_radius=8,
+            font=ctk.CTkFont(family="SF Pro Text", size=12, weight="bold"),
+            fg_color=COLOR_SUCCESS_GREEN if can_clamscan else COLOR_DISABLED_BTN_BG,
+            hover_color="#25B84B",
+            text_color="#111113" if can_clamscan else COLOR_DISABLED_BTN_TEXT,
+            state="normal" if can_clamscan else "disabled",
+            command=lambda: self._run_security_scan_async("Escaneo Rápido", include_macos_audit=True),
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            actions_inner,
+            text="📁 Escanear Carpeta...",
+            height=36,
+            corner_radius=8,
+            font=ctk.CTkFont(family="SF Pro Text", size=12, weight="bold"),
+            fg_color=COLOR_BG_CARD_HOVER,
+            hover_color=COLOR_BORDER,
+            state="normal" if can_clamscan else "disabled",
+            command=self._pick_and_scan_custom_target,
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            actions_inner,
+            text="🔎 Auditoría macOS (Sin ClamAV)",
+            height=36,
+            corner_radius=8,
+            font=ctk.CTkFont(family="SF Pro Text", size=12),
+            fg_color=COLOR_BG_CARD_HOVER,
+            hover_color=COLOR_BORDER,
+            state="normal" if can_audit else "disabled",
+            command=lambda: self._run_security_scan_async("audit_only", include_macos_audit=True),
+        ).pack(side="left")
+
+        # Results Section
+        if not self.security_report:
+            info_card = ctk.CTkFrame(
+                self.results_scroll,
+                fg_color=COLOR_BG_CARD,
+                corner_radius=12,
+                border_width=1,
+                border_color=COLOR_BORDER,
+            )
+            info_card.pack(fill="x", padx=8, pady=4)
+            ctk.CTkLabel(
+                info_card,
+                text=(
+                    "Qué analiza esta sección:\n"
+                    "• Firmas oficiales de ClamAV (virus, troyanos, adware y scripts maliciosos) con base de datos actualizable.\n"
+                    "• Auditoría nativa de macOS: LaunchAgents/LaunchDaemons sospechosos, scripts ocultos y binarios sin firma en zonas de riesgo.\n\n"
+                    "Nota: Este es un escáner bajo demanda (no intercepta procesos en tiempo real a nivel kernel)."
+                ),
+                font=ctk.CTkFont(family="SF Pro Text", size=12),
+                text_color=COLOR_TEXT_SECONDARY,
+                justify="left",
+                anchor="w",
+            ).pack(fill="x", padx=16, pady=16)
+            return
+
+        rep = self.security_report
+        summary_text = (
+            f"Último análisis ({rep.mode}) • {rep.started_at} • Duración: {rep.duration_sec}s • "
+            f"Archivos analizados: {rep.files_scanned}"
+        )
+        ctk.CTkLabel(
+            self.results_scroll,
+            text=summary_text,
+            font=ctk.CTkFont(family="SF Pro Text", size=11, weight="bold"),
+            text_color=COLOR_TEXT_SECONDARY,
+            anchor="w",
+        ).pack(fill="x", padx=12, pady=(2, 8))
+
+        if rep.error_message:
+            err_card = ctk.CTkFrame(
+                self.results_scroll,
+                fg_color="#302310",
+                corner_radius=10,
+                border_width=1,
+                border_color=COLOR_WARNING_AMBER,
+            )
+            err_card.pack(fill="x", padx=8, pady=4)
+            ctk.CTkLabel(
+                err_card,
+                text=f"⚠️ {rep.error_message}",
+                font=ctk.CTkFont(family="SF Pro Text", size=12),
+                text_color=COLOR_WARNING_AMBER,
+                anchor="w",
+            ).pack(fill="x", padx=14, pady=12)
+            return
+
+        if not active_findings:
+            clean_card = ctk.CTkFrame(
+                self.results_scroll,
+                fg_color="#162920",
+                corner_radius=12,
+                border_width=1,
+                border_color=COLOR_SUCCESS_GREEN,
+            )
+            clean_card.pack(fill="x", padx=8, pady=6)
+            ctk.CTkLabel(
+                clean_card,
+                text="✓ No se detectaron virus, troyanos ni persistencia sospechosa en las rutas analizadas.",
+                font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold"),
+                text_color=COLOR_SUCCESS_GREEN,
+                anchor="w",
+            ).pack(fill="x", padx=16, pady=16)
+            return
+
+        recommended_fixable = [
+            f for f in active_findings if f.can_trash and f.recommendation in ("delete", "disable")
+        ]
+        if recommended_fixable:
+            auto_card = ctk.CTkFrame(
+                self.results_scroll,
+                fg_color="#2A1B1A",
+                corner_radius=12,
+                border_width=1,
+                border_color=COLOR_DANGER_RED,
+            )
+            auto_card.pack(fill="x", padx=8, pady=(0, 8))
+
+            auto_row = ctk.CTkFrame(auto_card, fg_color="transparent")
+            auto_row.pack(fill="x", padx=14, pady=10)
+
+            ctk.CTkLabel(
+                auto_row,
+                text=(
+                    f"🧠 Asistente Automático AERO: {len(recommended_fixable)} elemento(s) recomendado(s) "
+                    "para eliminar/desactivar de forma segura (se envían a la Papelera, nunca se borran a ciegas)."
+                ),
+                font=ctk.CTkFont(family="SF Pro Text", size=12, weight="bold"),
+                text_color=COLOR_TEXT_PRIMARY,
+                anchor="w",
+                wraplength=540,
+                justify="left",
+            ).pack(side="left", fill="x", expand=True)
+
+            ctk.CTkButton(
+                auto_row,
+                text=f"🛡️ Solucionar {len(recommended_fixable)} Ahora",
+                width=185,
+                height=34,
+                corner_radius=8,
+                font=ctk.CTkFont(family="SF Pro Text", size=12, weight="bold"),
+                fg_color=COLOR_DANGER_RED,
+                hover_color=COLOR_DANGER_RED_HOVER,
+                command=self._auto_fix_recommended_findings,
+            ).pack(side="right", padx=(10, 0))
+
+        for finding in active_findings:
+            self._create_threat_card(self.results_scroll, finding)
+
+    def _create_threat_card(self, parent: ctk.CTkScrollableFrame, finding: ThreatFinding) -> None:
+        is_critical = finding.severity == "critical"
+        border_col = COLOR_DANGER_RED if is_critical else COLOR_WARNING_AMBER
+
+        card = ctk.CTkFrame(
+            parent,
+            fg_color=COLOR_BG_CARD,
+            corner_radius=10,
+            border_width=1,
+            border_color=border_col,
+        )
+        card.pack(fill="x", padx=8, pady=4)
+
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.pack(fill="x", padx=14, pady=10)
+
+        left = ctk.CTkFrame(row, fg_color="transparent")
+        left.pack(side="left", fill="x", expand=True)
+
+        badge_text = f"{'🔴 CRÍTICO' if is_critical else '🟠 REVISAR'} • {finding.source}"
+        ctk.CTkLabel(
+            left,
+            text=f"{badge_text} — {finding.threat_name}",
+            font=ctk.CTkFont(family="SF Pro Text", size=13, weight="bold"),
+            text_color=border_col,
+            anchor="w",
+        ).pack(fill="x")
+
+        ctk.CTkLabel(
+            left,
+            text=finding.path,
+            font=ctk.CTkFont(family="SF Pro Text", size=11),
+            text_color=COLOR_TEXT_PRIMARY,
+            anchor="w",
+        ).pack(fill="x", pady=(2, 1))
+
+        ctk.CTkLabel(
+            left,
+            text=f"{finding.recommendation_badge}  •  Firma: {finding.publisher}",
+            font=ctk.CTkFont(family="SF Pro Text", size=11, weight="bold"),
+            text_color=COLOR_SUCCESS_GREEN if finding.recommendation == "review" else border_col,
+            anchor="w",
+        ).pack(fill="x", pady=(4, 1))
+
+        if finding.recommendation_reason:
+            ctk.CTkLabel(
+                left,
+                text=f"💡 Qué hacer: {finding.recommendation_reason}",
+                font=ctk.CTkFont(family="SF Pro Text", size=11),
+                text_color=COLOR_TEXT_PRIMARY,
+                anchor="w",
+                wraplength=580,
+                justify="left",
+            ).pack(fill="x", pady=(1, 2))
+
+        ctk.CTkLabel(
+            left,
+            text=finding.detail,
+            font=ctk.CTkFont(family="SF Pro Text", size=11),
+            text_color=COLOR_TEXT_SECONDARY,
+            anchor="w",
+            wraplength=580,
+            justify="left",
+        ).pack(fill="x")
+
+        btns = ctk.CTkFrame(row, fg_color="transparent")
+        btns.pack(side="right", padx=(10, 0))
+
+        ctk.CTkButton(
+            btns,
+            text="Finder",
+            width=60,
+            height=28,
+            corner_radius=6,
+            font=ctk.CTkFont(family="SF Pro Text", size=11),
+            fg_color=COLOR_BG_CARD_HOVER,
+            hover_color=COLOR_BORDER,
+            command=lambda p=finding.path: reveal_in_finder(p),
+        ).pack(side="left", padx=(0, 6))
+
+        if finding.source == "Auditoría macOS":
+            ctk.CTkButton(
+                btns,
+                text="✓ Confiar",
+                width=74,
+                height=28,
+                corner_radius=6,
+                font=ctk.CTkFont(family="SF Pro Text", size=11),
+                fg_color="#1F3D2B",
+                hover_color="#28523A",
+                text_color=COLOR_SUCCESS_GREEN,
+                command=lambda f=finding: self._ignore_security_finding(f),
+            ).pack(side="left", padx=(0, 6))
+
+        if finding.can_trash:
+            trash_label = "🗑️ Desactivar" if finding.path.endswith(".plist") else "🗑️ Papelera"
+            ctk.CTkButton(
+                btns,
+                text=trash_label,
+                width=98,
+                height=28,
+                corner_radius=6,
+                font=ctk.CTkFont(family="SF Pro Text", size=11, weight="bold"),
+                fg_color=COLOR_DANGER_RED,
+                hover_color=COLOR_DANGER_RED_HOVER,
+                command=lambda f=finding: self._trash_security_finding(f),
+            ).pack(side="left")
 
     def _render_optimization_banner(self, parent: ctk.CTkScrollableFrame) -> None:
         report = self.boot_report or BootDiagnostics.run_diagnostics()
@@ -1896,7 +2584,7 @@ class AeroSystemCleanerApp(ctk.CTk):
         self.safe_reclaim_label.configure(text=f"🟢 100% Seguro limpiar: {format_size(safe_total)}")
 
         for mod, badge in self.nav_badges.items():
-            if mod == ModuleType.RAM_MONITOR:
+            if mod in (ModuleType.RAM_MONITOR, ModuleType.SECURITY):
                 continue
             badge.configure(text=format_size(module_bytes.get(mod, 0)))
 

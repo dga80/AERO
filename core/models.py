@@ -11,6 +11,7 @@ class ModuleType(Enum):
     DOWNLOADS_TM = "Descargas y Time Machine"
     OPTIMIZATION = "Inicio y Optimización"
     RAM_MONITOR = "Monitor y Turbo RAM"
+    SECURITY = "Escáner Antivirus"
 
 
 class CleanStrategy(Enum):
