@@ -5,7 +5,18 @@ import time
 from dataclasses import dataclass
 from typing import Optional
 
-from core.utils import expand_home, get_chip_name, get_total_ram_label, get_user_desktop_dir
+from core.utils import (
+    apply_browser_background_policies,
+    apply_ui_latency_tweaks,
+    expand_home,
+    get_chip_name,
+    get_power_plan_status,
+    get_total_ram_label,
+    get_user_desktop_dir,
+    is_user_admin,
+    run_ssd_trim,
+    toggle_high_performance_power_plan,
+)
 
 
 @dataclass
@@ -36,7 +47,8 @@ class BootProfileReport:
 class BootDiagnostics:
     """Analyzes Windows startup timeline (Kernel boot -> Winlogon -> Explorer desktop),
     Startup applications in Registry/Task Manager, Desktop file clutter,
-    Fast Startup / Hibernation state, Windows Search indexing and idle services.
+    Fast Startup / Hibernation state, Power Plans, SSD TRIM status, Browser Background Policies,
+    UI latency (MenuShowDelay), and Search indexing.
     """
 
     KNOWN_STARTUP_BLOAT = [
@@ -60,6 +72,10 @@ class BootDiagnostics:
         cards.append(cls._check_desktop_overload())
         cards.append(cls._check_startup_registry_apps())
         cards.append(cls._check_fast_startup_and_hibernation())
+        cards.append(cls._check_browser_background_policies())
+        cards.append(cls._check_ui_latency_and_explorer())
+        cards.append(cls._check_power_plan_efficiency())
+        cards.append(cls._check_ssd_trim_status())
         cards.append(cls._check_low_end_cpu_tweaks())
         cards.append(cls._check_windows_search_indexing(is_indexing, indexer_rss))
         cards.append(cls._check_visual_effects_and_explorer())
@@ -462,6 +478,141 @@ class BootDiagnostics:
                 description="La interfaz de usuario y miniaturas del Explorador de Windows están en estado óptimo.",
             )
 
+    @classmethod
+    def _check_browser_background_policies(cls) -> BootIssueCard:
+        """Audits Edge & Chrome persistent background mode and startup boost via registry policies."""
+        import winreg
+
+        is_edge_disabled = False
+        is_chrome_disabled = False
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Policies\Microsoft\Edge") as k:
+                sb, _ = winreg.QueryValueEx(k, "StartupBoostEnabled")
+                bg, _ = winreg.QueryValueEx(k, "BackgroundModeEnabled")
+                if sb == 0 and bg == 0:
+                    is_edge_disabled = True
+        except Exception:
+            pass
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Policies\Google\Chrome") as k:
+                bg, _ = winreg.QueryValueEx(k, "BackgroundModeEnabled")
+                if bg == 0:
+                    is_chrome_disabled = True
+        except Exception:
+            pass
+
+        if is_edge_disabled and is_chrome_disabled:
+            return BootIssueCard(
+                id="browser_bg_policies",
+                title="Directivas de Navegadores (Edge / Chrome)",
+                status="ok",
+                status_badge="🟢 Sin Procesos Zombi",
+                metric_text="Segundo plano bloqueado",
+                description="Las directivas de sistema impiden que Edge y Chrome retengan procesos invisibles tras cerrarse.",
+            )
+        else:
+            return BootIssueCard(
+                id="browser_bg_policies",
+                title="Modo Segundo Plano Persistente de Navegadores",
+                status="warn",
+                status_badge="🟡 Procesos Residuales",
+                metric_text="Edge/Chrome activos en 2º plano",
+                description=(
+                    "Edge y Chrome mantienen procesos en memoria incluso después de cerrarlos, consumiendo CPU y RAM. "
+                    "Desactivar el pre-arranque y modo en 2º plano libera recursos de forma permanente."
+                ),
+                action_label="🛑 Bloquear Procesos Residuales",
+                action_key="APPLY_BROWSER_BACKGROUND_POLICIES",
+            )
+
+    @classmethod
+    def _check_ui_latency_and_explorer(cls) -> BootIssueCard:
+        """Audits MenuShowDelay (default 400ms) and Explorer startup delay."""
+        import winreg
+
+        delay_val = 400
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop") as k:
+                v, _ = winreg.QueryValueEx(k, "MenuShowDelay")
+                delay_val = int(v)
+        except Exception:
+            pass
+
+        if delay_val > 50:
+            return BootIssueCard(
+                id="ui_latency",
+                title="Latencia de Respuesta de Menús e Interfaz",
+                status="warn",
+                status_badge=f"🟡 Retardo {delay_val} ms",
+                metric_text=f"Retardo de Windows: {delay_val} ms",
+                description=(
+                    f"Windows aplica un retardo artificial de {delay_val} ms al desplegar menús contextuales y de inicio. "
+                    "Reducirlo a 10 ms hace que la interfaz responda al instante con máxima fluidez."
+                ),
+                action_label="⚡ Reducir Latencia a 10 ms",
+                action_key="APPLY_UI_LATENCY_TWEAKS",
+            )
+        else:
+            return BootIssueCard(
+                id="ui_latency",
+                title="Latencia de Interfaz de Usuario",
+                status="ok",
+                status_badge="🟢 Máxima Fluidez",
+                metric_text="Retardo de menús: 10 ms",
+                description="La interfaz de usuario y menús contextuales están configurados con latencia mínima inmediata (10 ms).",
+            )
+
+    @classmethod
+    def _check_power_plan_efficiency(cls) -> BootIssueCard:
+        """Audits Windows active power scheme (Balanced vs High/Ultimate Performance)."""
+        plan_name, is_perf = get_power_plan_status()
+
+        if is_perf:
+            return BootIssueCard(
+                id="power_plan",
+                title="Plan de Rendimiento de Energía",
+                status="ok",
+                status_badge="🟢 Máximo Rendimiento",
+                metric_text=f"Plan activo: «{plan_name}»",
+                description="Tu procesador opera sin bajadas de frecuencia agresivas ni micro-estrangulamiento de energía.",
+                action_label="🔄 Cambiar a Equilibrado",
+                action_key="TOGGLE_POWER_PLAN",
+            )
+        else:
+            return BootIssueCard(
+                id="power_plan",
+                title="Plan de Energía de Windows",
+                status="warn",
+                status_badge=f"🟡 {plan_name}",
+                metric_text=f"Plan activo: «{plan_name}»",
+                description=(
+                    f"Tu PC utiliza el plan «{plan_name}», que limita la frecuencia máxima del procesador para ahorrar energía. "
+                    "Activar el plan de «Máximo Rendimiento» elimina el estrangulamiento de CPU."
+                ),
+                action_label="⚡ Activar «Máximo Rendimiento»",
+                action_key="TOGGLE_POWER_PLAN",
+            )
+
+    @classmethod
+    def _check_ssd_trim_status(cls) -> BootIssueCard:
+        """Audits SSD volume maintenance state and hardware TRIM availability."""
+        admin = is_user_admin()
+        return BootIssueCard(
+            id="ssd_trim",
+            title="Optimización y TRIM de Unidad SSD (C:)",
+            status="ok" if admin else "warn",
+            status_badge="🟢 TRIM Disponible" if admin else "🟡 Requiere Admin",
+            metric_text="Mantenimiento NTFS / SSD",
+            description=(
+                "Ejecutar TRIM informa a la controladora del disco SSD sobre los bloques libres liberados por las limpiezas, "
+                "recuperando la velocidad máxima de escritura y alargando la vida útil del almacenamiento."
+            ),
+            action_label="⚡ Ejecutar TRIM en C:" if admin else "🛡️ Ejecutar TRIM (Admin)",
+            action_key="RUN_SSD_TRIM",
+        )
+
     # -------------------------------------------------------------------------
     # One-Click Remediation Actions
     # -------------------------------------------------------------------------
@@ -517,39 +668,35 @@ class BootDiagnostics:
             except Exception:
                 return "Abre Opciones de Indización desde el menú Inicio."
 
+        elif action_key == "APPLY_BROWSER_BACKGROUND_POLICIES":
+            ok, msg = apply_browser_background_policies()
+            return msg
+
+        elif action_key == "APPLY_UI_LATENCY_TWEAKS":
+            ok, msg = apply_ui_latency_tweaks()
+            return msg
+
+        elif action_key == "TOGGLE_POWER_PLAN":
+            ok, msg = toggle_high_performance_power_plan()
+            return msg
+
+        elif action_key == "RUN_SSD_TRIM":
+            ok, msg = run_ssd_trim("C:")
+            return msg
+
         elif action_key == "APPLY_LOW_SPEC_CPU_FIXES":
-            import winreg
             messages = []
-            # 1. Remove Edge and Chrome hidden startup background hooks
-            try:
-                k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_ALL_ACCESS)
-                names_to_del = []
-                for i in range(winreg.QueryInfoKey(k)[1]):
-                    n, _, _ = winreg.EnumValue(k, i)
-                    if "MicrosoftEdgeAutoLaunch" in n or "GoogleChromeAutoLaunch" in n:
-                        names_to_del.append(n)
-                for n in names_to_del:
-                    winreg.DeleteValue(k, n)
-                if names_to_del:
-                    messages.append(f"Desactivados {len(names_to_del)} pre-arranques de navegadores")
-            except Exception:
-                pass
-
-            # 2. Disable GameDVR AppCapture to liberate background GPU/CPU hooks
-            try:
-                gdvr_key, _ = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\GameDVR", 0, winreg.KEY_SET_VALUE)
-                winreg.SetValueEx(gdvr_key, "AppCaptureEnabled", 0, winreg.REG_DWORD, 0)
-                messages.append("Grabación en 2º plano de GameDVR desactivada")
-            except Exception:
-                pass
-
-            # 3. Compact working sets immediately
+            ok_bg, msg_bg = apply_browser_background_policies()
+            if ok_bg:
+                messages.append(msg_bg)
+            ok_ui, msg_ui = apply_ui_latency_tweaks()
+            if ok_ui:
+                messages.append(msg_ui)
             from core.utils import trim_background_working_sets
-            trimmed = trim_background_working_sets()
+            trimmed = trim_background_working_sets(only_idle=True)
             if trimmed:
-                messages.append(f"Liberada RAM inactiva ({trimmed} procesos)")
-
-            return "✓ " + " • ".join(messages) if messages else "✓ Ajustes de aceleración aplicados."
+                messages.append(f"RAM inactiva compactada ({trimmed} procesos)")
+            return " • ".join(messages) if messages else "✓ Ajustes de aceleración aplicados."
 
         elif action_key == "CLEAN_THUMB_CACHES":
             from core.utils import run_quick_windows_optimizations

@@ -7,6 +7,7 @@ from core.boot_diagnostics import BootDiagnostics, BootIssueCard, BootProfileRep
 from core.cleaner import CleanResult, SafeCleaner
 from core.models import ModuleType, SafetyLevel, ScanItem, ScanSummary
 from core.ram_optimizer import AppRamGroup, RamHealthSnapshot, RamOptimizer
+from ui.security_window import SecurityScannerWindow
 from core.scanner import SystemDataScanner
 from core.utils import (
     empty_windows_trash,
@@ -377,6 +378,12 @@ class AeroSystemCleanerApp(ctk.CTk):
     # -------------------------------------------------------------------------
     # Layout Construction
     # -------------------------------------------------------------------------
+    def _open_security_scanner(self) -> None:
+        if hasattr(self, "_security_win") and self._security_win is not None and self._security_win.winfo_exists():
+            self._security_win.focus()
+            return
+        self._security_win = SecurityScannerWindow(self)
+
     def _build_layout(self) -> None:
         self.grid_columnconfigure(0, weight=0, minsize=310)
         self.grid_columnconfigure(1, weight=1)
@@ -716,6 +723,20 @@ class AeroSystemCleanerApp(ctk.CTk):
         )
         self.clear_sel_btn.pack(side="left", pady=12)
 
+        self.security_btn = ctk.CTkButton(
+            top_bar,
+            text="🛡️ Antivirus",
+            font=ctk.CTkFont(family=FONT_TEXT, size=12, weight="bold"),
+            fg_color="#2A2D36",
+            hover_color=COLOR_ACCENT_BLUE_HOVER,
+            text_color="#FFFFFF",
+            height=38,
+            corner_radius=8,
+            width=115,
+            command=self._open_security_scanner,
+        )
+        self.security_btn.pack(side="left", padx=(8, 0), pady=12)
+
         self.trash_btn = ctk.CTkButton(
             top_bar,
             text="🗑️ Mover a la Papelera (0)",
@@ -811,6 +832,8 @@ class AeroSystemCleanerApp(ctk.CTk):
                     self._on_empty_trash_complete(payload)
                 elif msg_type == "QUICK_OPT_DONE":
                     self.status_label.configure(text=payload)
+                    if self.active_filter == ModuleType.OPTIMIZATION:
+                        self._refresh_boot_diagnostics_async(render_when_done=True, custom_status=payload)
                 elif msg_type == "RAM_DATA_READY":
                     health, groups, should_render, custom_msg, trash_sz = payload
                     self.ram_health = health
@@ -1524,12 +1547,12 @@ class AeroSystemCleanerApp(ctk.CTk):
 
         ctk.CTkButton(
             right_col,
-            text="⚡ Optimizar Explorer y DNS",
+            text="⚡ Optimizar Latencia, RAM y DNS",
             font=ctk.CTkFont(family=FONT_TEXT, size=12, weight="bold"),
             fg_color=COLOR_ACCENT_BLUE,
             hover_color=COLOR_ACCENT_BLUE_HOVER,
             text_color="#FFFFFF",
-            width=205,
+            width=215,
             height=34,
             corner_radius=8,
             command=self._run_quick_optimizations_async,

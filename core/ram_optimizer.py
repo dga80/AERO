@@ -74,10 +74,6 @@ class RamOptimizer:
         "onedrivestandaloneupdater": "Actualizador en segundo plano de Microsoft OneDrive.",
         "cortana": "Asistente Cortana en segundo plano. 100% seguro de liberar.",
         "skypeapp": "Proceso residual de Skype en segundo plano.",
-        "teams": "Cliente de Microsoft Teams en segundo plano.",
-        "ms-teams": "Microsoft Teams en segundo plano (WebView2). Seguro de cerrar para liberar ~700 MB de RAM.",
-        "msteams": "Microsoft Teams en segundo plano.",
-        "msteamsupdate": "Actualizador de Microsoft Teams en segundo plano.",
         "coresync": "Demonio de sincronización en segundo plano de Adobe Creative Cloud.",
         "ccxprocess": "Proceso en segundo plano de Adobe Creative Cloud.",
         "adobeipcbroker": "Proceso intercomunicador de Adobe en segundo plano.",
@@ -153,8 +149,9 @@ class RamOptimizer:
         "widgets": ("Widgets y Noticias de Windows", "Segundo Plano"),
         "widgetservice": ("Widgets y Noticias de Windows", "Segundo Plano"),
         "phoneexperiencehost": ("Enlace Móvil (Phone Link)", "Segundo Plano"),
-        "ms-teams": ("Microsoft Teams", "Segundo Plano"),
-        "msteams": ("Microsoft Teams", "Segundo Plano"),
+        "teams": ("Microsoft Teams", "Aplicación"),
+        "ms-teams": ("Microsoft Teams", "Aplicación"),
+        "msteams": ("Microsoft Teams", "Aplicación"),
         "outlook": ("Microsoft Outlook", "Aplicación"),
         "excel": ("Microsoft Excel", "Aplicación"),
         "winword": ("Microsoft Word", "Aplicación"),
@@ -186,6 +183,7 @@ class RamOptimizer:
         "SearchHost (Búsqueda de Windows)": "Interfaz de búsqueda del menú Inicio; se puede reciclar sin riesgo para recuperar RAM.",
         "Widgets y Noticias de Windows": "Panel de noticias y clima de la barra de tareas; consume bastante RAM y es 100% seguro reciclarlo.",
         "Enlace Móvil (Phone Link)": "Sincronización con el móvil en segundo plano; seguro de liberar si no lo usas.",
+        "Microsoft Teams": "Plataforma de comunicación, reuniones y chat de Microsoft (protegida para no interrumpir tus llamadas).",
     }
 
     @classmethod
@@ -427,8 +425,9 @@ class RamOptimizer:
                     daemon_freed += freed
                     count_recycled += 1
 
-        # Trim idle RAM working sets across processes using Windows Kernel32/Psapi EmptyWorkingSet
-        trimmed_procs = trim_background_working_sets()
+        # Trim idle RAM working sets across processes safely using Windows Kernel32/Psapi EmptyWorkingSet
+        # protecting foreground window and applying EcoQoS to background updaters
+        trimmed_procs = trim_background_working_sets(only_idle=True)
         run_quick_windows_optimizations()
 
         after_vm = psutil.virtual_memory()
@@ -438,10 +437,10 @@ class RamOptimizer:
         if total_reclaimed > 0 or trimmed_procs > 0:
             msg = (
                 f"🚀 Modo Turbo RAM completado: ~{format_size(total_reclaimed)} de RAM recuperados "
-                f"({count_recycled} proceso(s) reciclados, {trimmed_procs} Working Sets compactados + DNS limpio)."
+                f"({count_recycled} proceso(s) reciclados, {trimmed_procs} Working Sets compactados con EcoQoS + latencia de UI a 10 ms)."
             )
         else:
             msg = (
-                "🚀 Modo Turbo RAM completado: Tu memoria RAM y caché DNS ya están optimizadas al máximo."
+                "🚀 Modo Turbo RAM completado: Tu memoria RAM, procesos en 2º plano y latencia de UI ya están optimizados al máximo."
             )
         return count_recycled, total_reclaimed, msg
