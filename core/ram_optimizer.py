@@ -1,10 +1,16 @@
+from dataclasses import dataclass
 import os
 import re
 import signal
 import subprocess
-from dataclasses import dataclass
 
-from core.utils import format_size, get_chip_name, get_total_ram_bytes, run_quick_macos_optimizations
+from core.utils import (
+    format_size,
+    get_chip_name,
+    get_total_ram_bytes,
+    record_cleaning_event,
+    run_quick_macos_optimizations,
+)
 
 
 @dataclass
@@ -45,8 +51,6 @@ class RamOptimizer:
     so non-technical users can see what is eating their RAM and safely free background daemons.
     """
 
-    # Background services/daemons that frequently bloat in RAM on macOS and are 100% safe
-    # to terminate (macOS or the parent app restarts them cleanly on demand with tiny RAM).
     RECYCLABLE_DAEMONS: dict[str, str] = {
         "applespell": "Caché del corrector ortográfico de macOS. Se infla con el uso; reiniciarlo libera RAM al instante sin afectar nada.",
         "mediaanalysisd": "Analizador en segundo plano de caras y objetos en fotos/vídeos de macOS. Consume bastante RAM; es 100% seguro pausarlo.",
@@ -101,7 +105,6 @@ class RamOptimizer:
         "assistantservice": "Servicio residual en segundo plano de Snap Camera.",
     }
 
-    # Core macOS & current session processes that should never be closed by the user
     PROTECTED_APPS = {
         "aero",
         "antigravity",
@@ -124,11 +127,13 @@ class RamOptimizer:
         "setstoreupdateservice",
         "sharingd",
         "siri ai",
+        "terminal",
+        "iterm2",
     }
 
     APP_DESCRIPTIONS: dict[str, str] = {
         "Google Chrome": "Navegador web (suma la ventana principal, extensiones y todas las pestañas abiertas).",
-        "Antigravity": "Tu entorno de desarrollo e IA actual (protegido para no cerrar tu sesión activa).",
+        "Antigravity": "Entorno de desarrollo e IA activo (protegido para no cerrar tu sesión actual).",
         "AppleSpell": "Servicio del corrector ortográfico de macOS. Acumula RAM con las horas; puedes reciclarlo sin riesgo.",
         "mediaanalysisd": "Proceso de macOS que escanea fotos y vídeos buscando texto y caras en segundo plano. Puedes reciclarlo para ganar RAM.",
         "photoanalysisd": "Proceso de análisis de Fotos en segundo plano. Puedes reciclarlo para ganar RAM.",
@@ -237,7 +242,7 @@ class RamOptimizer:
 
     @classmethod
     def _read_cpu_and_gpu_metrics(cls) -> dict:
-        """Reads Apple Silicon CPU load average, core count, and live IOAccelerator GPU telemetry."""
+        """Reads Apple Silicon / Intel CPU load average, core count, and live IOAccelerator GPU telemetry."""
         cpu_cores = os.cpu_count() or 8
         load_1m = 0.0
         try:
@@ -409,15 +414,17 @@ class RamOptimizer:
                 except Exception:
                     pass
         else:
+            escaped_name = group.app_name.replace("\\", "\\\\").replace('"', '\\"')
             try:
-                subprocess.run(
-                    ["osascript", "-e", f'tell application "{group.app_name}" to quit'],
+                proc = subprocess.run(
+                    ["osascript", "-e", f'tell application "{escaped_name}" to quit'],
                     capture_output=True,
                     text=True,
                     timeout=4,
                     check=False,
                 )
-                killed_any = True
+                if proc.returncode == 0:
+                    killed_any = True
             except Exception:
                 pass
 
@@ -435,9 +442,8 @@ class RamOptimizer:
 
     @classmethod
     def run_turbo_ram_boost(cls) -> tuple[int, int, str]:
-        """Finds all running recyclable background daemons (AppleSpell, mediaanalysisd,
-        photoanalysisd, MTLCompilerService, QuickLookUIService, Weather, Home, Adobe helpers),
-        terminates them safely so macOS reclaims their bloated RAM, and runs QuickLook + DNS optimizations.
+        """Finds all running recyclable background daemons, terminates them safely so macOS
+        reclaims their bloated RAM, and runs QuickLook + DNS optimizations.
         """
         groups = cls.get_top_ram_groups(limit=60)
         total_freed = 0
@@ -453,6 +459,7 @@ class RamOptimizer:
         run_quick_macos_optimizations()
 
         if count_recycled > 0:
+            record_cleaning_event(0, count_recycled, action=f"Turbo RAM (~{format_size(total_freed)} reciclados)")
             msg = (
                 f"🚀 Modo Turbo RAM completado: {count_recycled} demonio(s) en segundo plano reciclados "
                 f"(~{format_size(total_freed)} de RAM recuperados) + Finder y DNS optimizados."

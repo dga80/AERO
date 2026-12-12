@@ -5,32 +5,29 @@ Combines:
    ~/Library/Application Support/AERO/clamav/ (no sudo required).
 2. Native macOS persistence & heuristic audit (LaunchAgents/Daemons,
    suspicious inline scripts, hidden executables, and unsigned payloads).
+3. Native macOS Security Posture Audit (SIP, Gatekeeper, XProtect, FileVault).
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from datetime import datetime
 import json
 import os
+from pathlib import Path
 import plistlib
 import shlex
 import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass, field
-from datetime import datetime
-from pathlib import Path
 from typing import Callable, Optional
 
 from send2trash import send2trash
+from core.utils import get_aero_data_dir, record_cleaning_event
 
 
 ProgressCallback = Callable[[str, float], None]
-
-APP_SUPPORT_CLAMAV_DIR = Path.home() / "Library" / "Application Support" / "AERO" / "clamav"
-USER_DB_DIR = APP_SUPPORT_CLAMAV_DIR / "db"
-USER_FRESHCLAM_CONF = APP_SUPPORT_CLAMAV_DIR / "freshclam.conf"
-IGNORED_PATHS_FILE = APP_SUPPORT_CLAMAV_DIR / "ignored_paths.json"
 
 SYSTEM_DB_CANDIDATES = [
     Path("/opt/homebrew/var/lib/clamav"),
@@ -66,6 +63,30 @@ SUSPICIOUS_CMD_TOKENS = (
 RISKY_SCRIPT_EXTENSIONS = {".command", ".sh", ".scpt", ".applescript"}
 
 
+def _clamav_dir() -> Path:
+    d = get_aero_data_dir() / "clamav"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _user_db_dir() -> Path:
+    d = _clamav_dir() / "db"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _ignored_paths_file() -> Path:
+    return _clamav_dir() / "ignored_paths.json"
+
+
+@dataclass
+class MacSecurityPosture:
+    sip_enabled: bool
+    gatekeeper_enabled: bool
+    filevault_enabled: bool
+    xprotect_version: str
+
+
 @dataclass
 class SecurityEngineStatus:
     clamav_installed: bool
@@ -77,6 +98,7 @@ class SecurityEngineStatus:
     db_last_updated: Optional[str]
     db_files_count: int
     db_total_size_bytes: int
+    posture: Optional[MacSecurityPosture] = None
 
 
 @dataclass
@@ -119,23 +141,24 @@ def _find_binary(name: str) -> Optional[str]:
 
 
 def _ensure_user_freshclam_config() -> Path:
-    APP_SUPPORT_CLAMAV_DIR.mkdir(parents=True, exist_ok=True)
-    USER_DB_DIR.mkdir(parents=True, exist_ok=True)
+    db_dir = _user_db_dir()
+    conf_path = _clamav_dir() / "freshclam.conf"
     conf_text = (
-        f"DatabaseDirectory {USER_DB_DIR}\n"
+        f"DatabaseDirectory {db_dir}\n"
         "DatabaseMirror database.clamav.net\n"
         "DNSDatabaseInfo current.cvd.clamav.net\n"
         "ConnectTimeout 30\n"
         "ReceiveTimeout 60\n"
         "CompressLocalDatabase yes\n"
     )
-    USER_FRESHCLAM_CONF.write_text(conf_text, encoding="utf-8")
-    return USER_FRESHCLAM_CONF
+    conf_path.write_text(conf_text, encoding="utf-8")
+    return conf_path
 
 
 def _resolve_active_db_dir() -> tuple[Path, list[Path]]:
     """Return the active ClamAV database directory and its signature files."""
-    candidates = [USER_DB_DIR, *SYSTEM_DB_CANDIDATES]
+    user_db = _user_db_dir()
+    candidates = [user_db, *SYSTEM_DB_CANDIDATES]
     for candidate in candidates:
         if not candidate.is_dir():
             continue
@@ -145,11 +168,67 @@ def _resolve_active_db_dir() -> tuple[Path, list[Path]]:
         ]
         if db_files:
             return candidate, db_files
-    return USER_DB_DIR, []
+    return user_db, []
+
+
+def get_macos_security_posture() -> MacSecurityPosture:
+    """Checks native macOS protections: SIP (csrutil), Gatekeeper (spctl), XProtect, and FileVault."""
+    sip_on = True
+    try:
+        out = subprocess.check_output(["csrutil", "status"], text=True, stderr=subprocess.STDOUT, timeout=2)
+        sip_on = "enabled" in out.lower()
+    except Exception:
+        pass
+
+    gk_on = True
+    try:
+        proc = subprocess.run(
+            ["spctl", "--status"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        combined = ((proc.stdout or "") + " " + (proc.stderr or "")).lower()
+        if "disabled" in combined:
+            gk_on = False
+    except Exception:
+        pass
+
+    fv_on = False
+    try:
+        fv_out = subprocess.check_output(["fdesetup", "status"], text=True, stderr=subprocess.DEVNULL, timeout=2)
+        fv_on = "FileVault is On" in fv_out
+    except Exception:
+        pass
+
+    xprotect_ver = "Activo"
+    xp_candidates = [
+        "/Library/Apple/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist",
+        "/System/Library/CoreServices/XProtect.bundle/Contents/Info.plist",
+    ]
+    for xp_plist in xp_candidates:
+        if os.path.isfile(xp_plist):
+            try:
+                with open(xp_plist, "rb") as fh:
+                    pdata = plistlib.load(fh)
+                ver = pdata.get("CFBundleShortVersionString")
+                if ver:
+                    xprotect_ver = f"v{ver}"
+                    break
+            except Exception:
+                continue
+
+    return MacSecurityPosture(
+        sip_enabled=sip_on,
+        gatekeeper_enabled=gk_on,
+        filevault_enabled=fv_on,
+        xprotect_version=xprotect_ver,
+    )
 
 
 def get_engine_status() -> SecurityEngineStatus:
-    """Inspect ClamAV binaries, Homebrew availability, and signature DB status."""
+    """Inspect ClamAV binaries, Homebrew availability, signature DB status, and macOS posture."""
     clamscan_path = _find_binary("clamscan")
     freshclam_path = _find_binary("freshclam")
     brew_path = _find_binary("brew")
@@ -172,6 +251,7 @@ def get_engine_status() -> SecurityEngineStatus:
         db_last_updated=last_updated,
         db_files_count=len(db_files),
         db_total_size_bytes=total_size,
+        posture=get_macos_security_posture(),
     )
 
 
@@ -185,13 +265,14 @@ def update_virus_database(
         return False, "freshclam no está instalado. Instala ClamAV primero."
 
     conf_path = _ensure_user_freshclam_config()
+    user_db = _user_db_dir()
     if progress_cb:
         progress_cb("Conectando con servidores de firmas ClamAV...", 0.15)
 
     cmd = [
         freshclam,
         f"--config-file={conf_path}",
-        f"--datadir={USER_DB_DIR}",
+        f"--datadir={user_db}",
     ]
 
     try:
@@ -301,10 +382,11 @@ def _is_user_trashable(path_str: str) -> bool:
 
 
 def _load_ignored_paths() -> set[str]:
-    if not IGNORED_PATHS_FILE.is_file():
+    f = _ignored_paths_file()
+    if not f.is_file():
         return set()
     try:
-        data = json.loads(IGNORED_PATHS_FILE.read_text(encoding="utf-8"))
+        data = json.loads(f.read_text(encoding="utf-8"))
         if isinstance(data, list):
             return {str(x) for x in data}
     except Exception:
@@ -312,22 +394,39 @@ def _load_ignored_paths() -> set[str]:
     return set()
 
 
+def get_ignored_paths() -> list[str]:
+    """Returns sorted list of user-trusted security paths."""
+    return sorted(_load_ignored_paths())
+
+
 def ignore_finding_path(path: str) -> tuple[bool, str]:
     """Persist a user-trusted path in the local allowlist."""
     try:
-        APP_SUPPORT_CLAMAV_DIR.mkdir(parents=True, exist_ok=True)
         ignored = _load_ignored_paths()
         ignored.add(path)
-        IGNORED_PATHS_FILE.write_text(
-            json.dumps(sorted(ignored), indent=2), encoding="utf-8"
+        _ignored_paths_file().write_text(
+            json.dumps(sorted(ignored), indent=2, ensure_ascii=False), encoding="utf-8"
         )
         return True, f"Marcado como confiable: {os.path.basename(path)}"
     except Exception as exc:
         return False, f"No se pudo guardar en la lista de confianza: {exc}"
 
 
+def remove_ignored_path(path: str) -> tuple[bool, str]:
+    """Removes a path from the user-trusted security allowlist."""
+    try:
+        ignored = _load_ignored_paths()
+        ignored.discard(path)
+        _ignored_paths_file().write_text(
+            json.dumps(sorted(ignored), indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        return True, f"Eliminado de rutas confiables: {os.path.basename(path)}"
+    except Exception as exc:
+        return False, f"No se pudo actualizar la lista de confianza: {exc}"
+
+
 def _get_codesign_publisher(binary_path: str) -> tuple[bool, str]:
-    """Return (is_valid_signature, publisher_name) using macOS codesign."""
+    """Return (is_valid_signature, publisher_name) using macOS codesign (fails closed on error)."""
     if not binary_path or not os.path.exists(binary_path):
         return False, "Archivo inexistente"
     target = binary_path
@@ -338,22 +437,23 @@ def _get_codesign_publisher(binary_path: str) -> tuple[bool, str]:
             ["/usr/bin/codesign", "-v", target],
             capture_output=True,
             timeout=5,
+            check=False,
         )
-        is_valid = verify.returncode == 0
-        if not is_valid:
+        if verify.returncode != 0:
             return False, "Sin firma digital válida"
         info = subprocess.run(
             ["/usr/bin/codesign", "-dvv", target],
             capture_output=True,
             text=True,
             timeout=5,
+            check=False,
         )
         for line in (info.stderr or "").splitlines():
             if line.startswith("Authority="):
                 return True, line.split("=", 1)[1].strip()
         return True, "Firmado (macOS)"
     except Exception:
-        return True, "Verificación omitida"
+        return False, "No se pudo verificar firma"
 
 
 def _codesign_is_valid(binary_path: str) -> bool:
@@ -384,7 +484,11 @@ def run_macos_persistence_audit(
             return findings
         if not folder.is_dir():
             continue
-        for entry in folder.iterdir():
+        try:
+            folder_entries = list(folder.iterdir())
+        except PermissionError:
+            continue
+        for entry in folder_entries:
             if cancel_event and cancel_event.is_set():
                 return findings
             if entry.suffix.lower() != ".plist" or not entry.is_file():
@@ -430,7 +534,7 @@ def run_macos_persistence_audit(
 
             if suspicious_reasons:
                 idx += 1
-                is_recommended_disable = high_risk_pattern or publisher == "Sin firma digital válida"
+                is_recommended_disable = high_risk_pattern or publisher in ("Sin firma digital válida", "No se pudo verificar firma")
                 findings.append(
                     ThreatFinding(
                         id=f"audit_{idx}",
@@ -531,6 +635,7 @@ def run_security_scan(
     started_str = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
     findings: list[ThreatFinding] = []
     files_scanned = 0
+    ignored_paths = _load_ignored_paths()
 
     if mode == "audit_only":
         audit_findings = run_macos_persistence_audit(progress_cb=progress_cb, cancel_event=cancel_event)
@@ -593,6 +698,8 @@ def run_security_scan(
         status.clamscan_path,
         f"--database={status.db_dir}",
         "-r",
+        "--exclude-dir=^/proc",
+        "--exclude-dir=/\\.git/",
         "--max-filesize=100M",
         "--max-scansize=250M",
         *scan_targets,
@@ -636,6 +743,8 @@ def run_security_scan(
 
             if line.endswith(" FOUND") and ": " in line:
                 file_part, sig_part = line.rsplit(": ", 1)
+                if file_part in ignored_paths:
+                    continue
                 sig_name = sig_part[:-6].strip()
                 clam_idx += 1
                 findings.append(
@@ -666,9 +775,11 @@ def run_security_scan(
                 files_scanned += 1
                 if progress_cb and files_scanned % 10 == 0:
                     fname = os.path.basename(line.split(":", 1)[0])
+                    # Smooth monotonic asymptotic curve from 0.22 -> 0.95 (never loops backwards)
+                    prog = 0.22 + 0.73 * (1.0 - 1.0 / (1.0 + files_scanned / 350.0))
                     progress_cb(
                         f"Escaneando ({files_scanned} archivos): {fname[:45]}",
-                        min(0.95, 0.22 + (files_scanned % 100) * 0.007),
+                        min(0.95, prog),
                     )
         proc.wait()
     except Exception as exc:
@@ -699,15 +810,25 @@ def trash_threat_file(path: str) -> tuple[bool, str]:
     if not os.path.exists(path):
         return False, "El archivo ya no existe en disco."
 
+    uid = os.getuid()
     if _is_user_trashable(path):
         try:
             if path.endswith(".plist") and "/Library/LaunchAgents/" in path:
-                subprocess.run(
-                    ["/bin/launchctl", "unload", path],
+                bootout = subprocess.run(
+                    ["/bin/launchctl", "bootout", f"gui/{uid}", path],
                     capture_output=True,
                     timeout=5,
+                    check=False,
                 )
+                if bootout.returncode != 0:
+                    subprocess.run(
+                        ["/bin/launchctl", "unload", path],
+                        capture_output=True,
+                        timeout=5,
+                        check=False,
+                    )
             send2trash(path)
+            record_cleaning_event(0, 1, action=f"Seguridad: Cuarentena en Papelera ({os.path.basename(path)})")
             return True, f"Enviado a la Papelera: {os.path.basename(path)}"
         except Exception as exc:
             return False, f"No se pudo enviar a la Papelera: {exc}"
@@ -716,19 +837,23 @@ def trash_threat_file(path: str) -> tuple[bool, str]:
         trash_dest = str(Path.home() / ".Trash" / f"{os.path.basename(path)}.{int(time.time())}")
         q_path = shlex.quote(path)
         q_dest = shlex.quote(trash_dest)
+        domain_target = "system" if path.startswith("/Library/LaunchDaemons/") else f"gui/{uid}"
         shell_cmd = (
-            f"/bin/launchctl unload {q_path} >/dev/null 2>&1 || true; "
+            f"/bin/launchctl bootout {domain_target} {q_path} >/dev/null 2>&1 "
+            f"|| /bin/launchctl unload {q_path} >/dev/null 2>&1 || true; "
             f"/bin/mv {q_path} {q_dest}"
         )
-        applescript = f'do shell script {json.dumps(shell_cmd)} with administrator privileges'
+        applescript = f"do shell script {json.dumps(shell_cmd)} with administrator privileges"
         try:
             res = subprocess.run(
                 ["/usr/bin/osascript", "-e", applescript],
                 capture_output=True,
                 text=True,
                 timeout=60,
+                check=False,
             )
             if res.returncode == 0:
+                record_cleaning_event(0, 1, action=f"Seguridad: Desactivado servicio ({os.path.basename(path)})")
                 return True, f"Desactivado y movido a la Papelera: {os.path.basename(path)}"
             err = (res.stderr or "").strip()
             if "User canceled" in err or "-128" in err:

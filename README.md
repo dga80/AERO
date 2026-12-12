@@ -1,33 +1,34 @@
-# AERO macOS — Analizador APFS, Limpiador Seguro y Turbo RAM
+# AERO macOS — Analizador APFS, Limpiador Seguro, Telemetría y Antivirus
 
-**AERO** es una aplicación de escritorio moderna para **macOS** construida en Python con **CustomTkinter**, diseñada para analizar y limpiar de forma segura el almacenamiento de **«Datos del Sistema» (System Data)** en volúmenes APFS y optimizar el uso de **Memoria Unificada (RAM)** en equipos Mac (Apple Silicon M1/M2/M3/M4 e Intel).
+**AERO** es una aplicación de escritorio moderna para **macOS** construida en Python con **CustomTkinter**, diseñada para analizar y limpiar de forma segura el almacenamiento de **«Datos del Sistema» (System Data)** en volúmenes APFS, monitorizar **RAM / CPU / GPU** en tiempo real y auditar la seguridad del equipo en Mac (Apple Silicon M1/M2/M3/M4 e Intel).
 
 ---
 
 ## ✨ Características Principales
 
-1. **Cálculo Físico Real en APFS (`st_blocks * 512`)**:
-   - A diferencia de otras utilidades que muestran el tamaño lógico inflado de archivos dispersos (*sparse files* como `Docker.raw`), AERO calcula los bloques físicos reales ocupados en el disco SSD APFS y deduplica enlaces duros (`st_ino`), coincidiendo con **Ajustes del Sistema → General → Almacenamiento**.
+1. **Cálculo Físico Real en APFS (`st_blocks * 512`) y Escaneo Multihilo**:
+   - Calcula los bloques físicos reales ocupados en el SSD APFS (evitando tamaños lógicos inflados en *sparse files* como `Docker.raw`), deduplica enlaces duros por `(st_dev, st_ino)` y paraleliza la medición con `ThreadPoolExecutor` y cancelación instantánea (**«⏹ Detener Escaneo»**).
+   - Barra de capacidad del contenedor APFS en tiempo real y detección guiada de permisos **TCC (Acceso Total al Disco)**.
 
-2. **6 Módulos Especializados**:
-   - **1. Cachés y Registros Seguros**: Analiza subcarpetas de `~/Library/Caches`, `~/Library/Logs` y el directorio temporal Darwin del usuario en `/private/var/folders` (archivos temporales huérfanos, restos de actualizadores en `$TMPDIR` y cachés en `C/`) sin tocar jamás las carpetas raíz ni las cachés internas protegidas de Apple (`com.apple.*`, `PassKit`, `GeoServices`, `CloudKit`).
-   - **2. Desarrollo e IA (`~/.cache`)**: Escanea dinámicamente todas las subcarpetas de `~/.cache` y detecta cachés pesadas de `Xcode DerivedData`, `CoreSimulator`, `HuggingFace (~/.cache/huggingface)`, `uv (~/.cache/uv)`, `npm (~/.npm/_cacache)`, `npx (~/.npm/_npx)`, `Yarn`, `pnpm`, `Bun`, `PyInstaller`, `Python Bytecode (com.apple.python)`, `pip`, `Gradle (~/.gradle)`, `Flutter/Dart (~/.pub-cache)`, `Maven (~/.m2)`, `Cargo` y `Homebrew`.
-   - **3. Inspector Inteligente de Restos de Apps**: Cruza `~/Library/Application Support`, `~/Library/Containers` (> 200 MB) y carpetas ocultas (`~/.vscode`, `~/.android`, `~/.rvm`, `~/.ollama`, `~/.local/share/powershell`) con `/Applications` y Spotlight (`mdfind`), distinguiendo automáticamente entre:
-     - 🟢 **App desinstalada (Resto huérfano — 100% Seguro borrar)**
-     - 🔴 **App instalada actualmente en uso (Protegida / No borrar)**
-   - **4. Descargas Pesadas y Time Machine**: Localiza archivos `> 500 MB` en `~/Downloads` (destacando `.dmg`, `.pkg`, `.zip`, `.iso`) y detecta instantáneas locales ocultas con `tmutil listlocalsnapshots /`.
+2. **7 Módulos Especializados**:
+   - **🧹 1. Cachés y Registros Seguros**: Analiza `~/Library/Caches` (incluyendo navegadores Chrome, Brave, Firefox, Edge, Arc y Spotify), `~/Library/Logs`, cachés internas de cualquier aplicación **Electron / Chromium** (`Cache`, `Code Cache`, `CachedData`, `GPUCache`, `GraphiteDawnCache`) y temporales Darwin en `/private/var/folders`, protegiendo siempre carpetas críticas de Apple (`CloudKit`, `PassKit`, `FamilyCircle`).
+   - **💻 2. Desarrollo, IA y Contenedores**: Escanea `~/.cache`, `Xcode DerivedData`, `Archives`, `iOS DeviceSupport`, `CoreSimulator`, backups locales iOS (`MobileSync/Backup`), `Docker.raw`, `HuggingFace`, `uv`, `npm`, `npx`, `Yarn`, `pnpm`, `Bun`, `TypeScript`, `Playwright`, `PyInstaller`, `pip`, `Conda`, `Go`, `Gradle`, `Flutter/Dart`, `Maven`, `Cargo`, `CocoaPods`, `Homebrew` y entornos inactivos (`node_modules`, `.venv`, `.next`, `target`) en carpetas de proyectos configurables.
+   - **📦 3. Inspector Inteligente de Restos de Apps**: Cruza `~/Library/Application Support`, `~/Library/Containers` y carpetas ocultas de `~` con `/Applications`, `~/Applications`, Spotlight (`mdfind`) y binarios CLI en `PATH`. Solo preselecciona aplicaciones **confirmadas como desinstaladas** y marca las carpetas no verificadas como **«🟡 Revisar»** para evitar falsos positivos.
+   - **📥 4. Descargas Pesadas y Time Machine**: Localiza archivos `> 500 MB` en `~/Downloads` y permite detectar y **purgar instantáneas locales** de Time Machine (`tmutil`) en 1 clic.
    - **⚡ 5. Arranque y Optimización (Boot & Login Profiler)**:
-     - **Cronómetro de Arranque en 3 fases**: Mide al segundo el tiempo de `Kernel ➔ LoginWindow`, `Contraseña ➔ Escritorio (Finder/Dock)` y tiempo activo.
-     - **Auditoría Automática de Frenos de Arranque**: Detecta sobrecarga de archivos en el Escritorio (`~/Desktop`), reapertura forzada de sesión (`TALLogoutSavesState`), extensiones pesadas inyectadas en el Finder (`pluginkit`, como Adobe CoreSync), demonios de terceros en `launchctl`, tormentas de indexación de Spotlight (`mds_stores` / `mdworker_shared`) y estado de FileVault/Preboot con botones de solución en 1 clic.
-   - **🚀 6. Monitor RAM, CPU y GPU (Telemetría en Vivo Apple Silicon)**:
-     - **Panel Bento de 3 Columnas**: Monitoreo en tiempo real de **Memoria Unificada y Swap**, **Carga de CPU (8 núcleos + proceso top)** y **Uso de GPU Integrada Metal (`IOAccelerator`: Motor gráfico, Renderer, Tiler y VRAM)** sin requerir permisos root.
-     - Agrupador inteligente de procesos (suma todos los `Helper / Renderer` y muestra etiquetas de consumo de RAM y `% CPU` en vivo).
-     - Botón **«🚀 Activar Modo Turbo RAM»** para reciclar demonios en segundo plano que acumulan memoria (`mediaanalysisd`, `photoanalysisd`, `AppleSpell`, `Weather`, `Home`, demonios de Adobe, etc.) sin cerrar tus apps de trabajo.
+     - Cronómetro de arranque en 3 fases (`Kernel ➔ LoginWindow`, `Contraseña ➔ Escritorio` y tiempo activo).
+     - Auditoría inteligente adaptada a **Apple Silicon** (reconociendo el cifrado hardware de FileVault en Secure Enclave), sobrecarga del Escritorio, reapertura `TALLogoutSavesState`, extensiones `pluginkit`, demonios `launchctl` y Spotlight.
+     - **Copia de seguridad reversible**: todos los ajustes de `defaults` y servicios deshabilitados pueden restaurarse en 1 clic con **«↩️ Revertir Ajustes»**.
+   - **🚀 6. Monitor RAM, CPU y GPU (Telemetría en Vivo con Sparklines)**:
+     - Panel Bento de 3 columnas con **auto-refresco en vivo (cada 3s)** y **gráficas históricas sparkline** para Memoria Unificada/Swap, Carga de CPU y Uso de GPU Metal (`IOAccelerator`).
+     - Agrupador de procesos y botón **«🚀 Activar Modo Turbo RAM»** para reciclar demonios en segundo plano sin cerrar tus apps de trabajo.
+   - **🛡️ 7. Escáner Antivirus y Blindaje macOS**:
+     - Integración en espacio de usuario con **ClamAV** (`clamscan` + `freshclam` sin `sudo` para firmas) combinada con **Auditoría nativa de persistencia macOS** (`LaunchAgents`, `LaunchDaemons`, firmas `codesign` y ejecutables ocultos en zonas de riesgo).
+     - Panel de postura de seguridad nativa: **SIP (`csrutil`)**, **Gatekeeper (`spctl`)**, **XProtect** y **FileVault**, con gestión de rutas confiables.
 
-3. **Seguridad Blindada para macOS**:
-   - Todo borrado utiliza exclusivamente **`Send2Trash`** para enviar archivos a la Papelera del Mac.
-   - Panel integrado de **🗑️ Papelera del Mac** en la barra lateral para inspeccionar o vaciar la Papelera con confirmación previa.
-   - Botón **«Ver en Finder»** (`open -R`) en cada elemento detectado.
+3. **Control Total, Búsqueda e Historial Auditable**:
+   - Buscador instantáneo por nombre/ruta/categoría, filtro por nivel de seguridad (`Todos` / `Seguros` / `Revisar`), ordenación por **Mayor tamaño** o **Más antiguos** y paginación dinámica.
+   - Todo borrado utiliza exclusivamente **`Send2Trash`** hacia la Papelera del Mac, con lista blanca global (**«Ignorar»**) e historial acumulado en `~/Library/Application Support/AERO/`.
 
 ---
 
@@ -49,17 +50,21 @@ python3 main.py
 
 ---
 
+## 🧪 Ejecutar Batería de Tests
+
+```bash
+source .venv/bin/activate
+pytest -v
+```
+
+---
+
 ## 📦 Crear el Ejecutable Nativo (`AERO.app`)
 
-El proyecto incluye un script automatizado con **PyInstaller** para generar el paquete nativo `AERO.app` para macOS:
+El proyecto incluye icono Retina nativo (`assets/AERO.icns`), `AERO.spec` con metadatos `Info.plist` y script automatizado con **PyInstaller**:
 
 ```bash
 chmod +x build_app.sh
 ./build_app.sh
-```
-
-Una vez finalizado, encontrarás la aplicación lista para usar en `dist/AERO.app`:
-
-```bash
 open dist/AERO.app
 ```

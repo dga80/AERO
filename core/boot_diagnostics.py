@@ -1,12 +1,22 @@
+from dataclasses import dataclass
+from datetime import datetime
 import os
 import re
 import subprocess
-from dataclasses import dataclass
-from datetime import datetime
 from typing import Optional
 
 from send2trash import send2trash
-from core.utils import expand_home, fast_dir_size, format_size, get_chip_name, get_total_ram_label
+from core.utils import (
+    apply_reversible_defaults_bool,
+    expand_home,
+    fast_dir_size,
+    format_size,
+    get_chip_name,
+    get_total_ram_label,
+    is_apple_silicon,
+    record_cleaning_event,
+    record_disabled_background_items,
+)
 
 
 @dataclass
@@ -58,13 +68,14 @@ class BootDiagnostics:
         k_to_l, l_to_d, uptime_str = cls._measure_boot_timeline()
         total_boot = k_to_l + l_to_d
 
-        cards: list[BootIssueCard] = []
-        cards.append(cls._check_desktop_overload())
-        cards.append(cls._check_reopen_windows_pref())
-        cards.append(cls._check_usb_io_and_aerial_wallpapers())
-        cards.append(cls._check_finder_extensions_and_daemons())
-        cards.append(cls._check_spotlight_and_external_drives())
-        cards.append(cls._check_filevault_and_nvram())
+        cards: list[BootIssueCard] = [
+            cls._check_desktop_overload(),
+            cls._check_reopen_windows_pref(),
+            cls._check_usb_io_and_aerial_wallpapers(),
+            cls._check_finder_extensions_and_daemons(),
+            cls._check_spotlight_and_external_drives(),
+            cls._check_filevault_and_nvram(),
+        ]
 
         crit_count = sum(1 for c in cards if c.status == "crit")
         warn_count = sum(1 for c in cards if c.status == "warn")
@@ -127,7 +138,7 @@ class BootDiagnostics:
                 if len(parts) < 7:
                     continue
                 comm = " ".join(parts[6:])
-                date_str = " ".join(parts[2:6])  # e.g. "Oct 29 18:05:12 2026"
+                date_str = " ".join(parts[2:6])
                 try:
                     dt = datetime.strptime(date_str, "%b %d %H:%M:%S %Y")
                     ts = int(dt.timestamp())
@@ -176,7 +187,6 @@ class BootDiagnostics:
         else:
             k_to_l = 12
 
-        # Distinguish human wait time at the login screen from actual post-password desktop load
         auth_start = session_auth_epoch if (session_auth_epoch > login_epoch) else login_epoch
         desktop_ready = finder_epoch
         if (
@@ -225,7 +235,7 @@ class BootDiagnostics:
                     "(como proyectos con venv/node_modules o multimedia). Al iniciar sesión, Finder y Spotlight "
                     "tienen que indexarlos y generar vistas previas antes de mostrar el escritorio fluido."
                 ),
-                action_label="📁 Agrupar Multimedia Suelta",
+                action_label="📁 Organizar Sueltos",
                 action_key="CLEAN_DESKTOP_LOOSE",
             )
         elif top_items > 15 or total_files > 1000:
@@ -237,9 +247,9 @@ class BootDiagnostics:
                 metric_text=f"{top_items} iconos • {files_label} archivos",
                 description=(
                     f"Tienes {top_items} elementos ({files_label} archivos totales) en el Escritorio. "
-                    "Mantener las carpetas de proyectos en ~/Proyectos evita que el Finder se bloquee al iniciar."
+                    "Mantener las carpetas de código fuera del Escritorio evita que Finder se bloquee al iniciar."
                 ),
-                action_label="📁 Agrupar Sueltos",
+                action_label="📁 Organizar Sueltos",
                 action_key="CLEAN_DESKTOP_LOOSE",
             )
         return BootIssueCard(
@@ -292,8 +302,8 @@ class BootDiagnostics:
                 status_badge="🔴 Consume RAM al Arrancar",
                 metric_text="TALLogoutSavesState Activo",
                 description=(
-                    "macOS tiene activado reabrir automáticamente las aplicaciones previas (como Chrome con todas "
-                    f"sus pestañas) en el mismo instante en que pones la contraseña, saturando tus {ram_label} de RAM."
+                    "macOS tiene activado reabrir automáticamente las aplicaciones previas (como navegadores con "
+                    f"todas sus pestañas) en el mismo instante en que pones la contraseña, saturando tus {ram_label} de RAM."
                 ),
                 action_label="⚡ Desactivar Reapertura",
                 action_key="DISABLE_REOPEN_WINDOWS",
@@ -374,7 +384,7 @@ class BootDiagnostics:
                         if aerials_bytes > 20 * 1024 * 1024
                         else ""
                     )
-                    + "Además, desactivar la creación de archivos .DS_Store en discos USB externos (como LaCie) y "
+                    + "Además, desactivar la creación de archivos .DS_Store en discos USB externos/unidades de red y "
                     "el demonio publicitario (adprivacyd) acelera el montaje de unidades al arrancar."
                 ),
                 action_label="⚡ Optimizar USB y Fondos 4K",
@@ -447,7 +457,7 @@ class BootDiagnostics:
                 metric_text=f"{issues_count} servicio(s)",
                 description=(
                     f"Se han detectado servicios que se inyectan en el inicio: {' • '.join(details)}. "
-                    "Puedes deshabilitarlos para que no intercepten el Finder ni consuman CPU al arrancar."
+                    "Puedes deshabilitarlos de forma reversible para que no intercepten el Finder al arrancar."
                 ),
                 action_label="🛡️ Desactivar Servicios",
                 action_key="DISABLE_BG_SERVICES",
@@ -547,49 +557,60 @@ class BootDiagnostics:
         except Exception:
             pass
 
+        users_note = f"Otras cuentas: {', '.join(other_users)}" if other_users else "1 cuenta principal"
+        chip_name = get_chip_name()
+        apple_silicon = is_apple_silicon()
+
+        if fv_on and apple_silicon:
+            return BootIssueCard(
+                id="filevault_nvram",
+                title="Cifrado Hardware APFS (FileVault & Secure Enclave)",
+                status="ok",
+                status_badge="🟢 Cifrado Hardware Óptimo",
+                metric_text=f"FileVault Activo • {users_note}",
+                description=(
+                    f"En {chip_name}, el motor AES dedicado en Secure Enclave cifra el SSD APFS en tiempo real "
+                    "sin penalización de velocidad de lectura/escritura y manteniendo tus datos protegidos."
+                ),
+            )
         if fv_on:
             return BootIssueCard(
                 id="filevault_nvram",
-                title="Cifrado Preboot FileVault y Cuentas Secundarias",
-                status="warn",
-                status_badge="🟡 Arranque Post-Contraseña",
-                metric_text="FileVault Activo",
+                title="Cifrado de Disco APFS (FileVault Preboot)",
+                status="ok",
+                status_badge="🟢 Protegido (Preboot EFI)",
+                metric_text=f"FileVault Activo • {users_note}",
                 description=(
-                    "Con FileVault activado, la pantalla inicial de contraseña es el Preboot EFI: macOS no "
-                    "arranca de verdad hasta después de meter la contraseña (añadiendo ~35-45s tras el login)."
+                    "FileVault protege tu disco mediante autenticación Preboot EFI: el sistema termina de cargar "
+                    "tras introducir la contraseña inicial, priorizando la seguridad de tus datos."
                 ),
             )
 
-        users_note = f"Otras cuentas en disco: {', '.join(other_users)}" if other_users else "1 cuenta principal"
         return BootIssueCard(
             id="filevault_nvram",
-            title="Arranque Directo APFS (FileVault & Preboot)",
+            title="Arranque Directo APFS (FileVault Desactivado)",
             status="ok",
             status_badge="🟢 Arranque Directo",
             metric_text=f"FileVault Off • {users_note}",
             description=(
-                "FileVault está desactivado: tu Mac carga el sistema operativo antes de la pantalla de login, "
-                "por lo que al introducir tu contraseña entras al escritorio en apenas 2-4 segundos."
+                "macOS precarga el sistema antes de la pantalla de login. "
+                + (
+                    f"Nota: en {chip_name} puedes activar FileVault en Ajustes del Sistema para mayor seguridad sin perder rendimiento."
+                    if apple_silicon
+                    else "Entras al escritorio en pocos segundos tras autenticarte."
+                )
             ),
         )
 
     # -------------------------------------------------------------------------
-    # One-Click Remediation Actions
+    # One-Click Remediation Actions (Reversible)
     # -------------------------------------------------------------------------
     @classmethod
     def execute_fix(cls, action_key: str) -> str:
         if action_key == "DISABLE_REOPEN_WINDOWS":
             try:
-                subprocess.run(
-                    ["defaults", "write", "com.apple.loginwindow", "TALLogoutSavesState", "-bool", "false"],
-                    check=False,
-                    timeout=3,
-                )
-                subprocess.run(
-                    ["defaults", "write", "-g", "ApplePersistence", "-bool", "false"],
-                    check=False,
-                    timeout=3,
-                )
+                apply_reversible_defaults_bool("com.apple.loginwindow", "TALLogoutSavesState", False)
+                apply_reversible_defaults_bool("-g", "ApplePersistence", False)
                 subprocess.run(
                     ["defaults", "delete", "com.apple.loginwindow", "TALAppsToRelaunchAtLogin"],
                     stderr=subprocess.DEVNULL,
@@ -601,39 +622,46 @@ class BootDiagnostics:
                     for fn in os.listdir(byhost):
                         if fn.startswith("com.apple.loginwindow.") and fn.endswith(".plist"):
                             try:
-                                os.remove(os.path.join(byhost, fn))
+                                send2trash(os.path.join(byhost, fn))
                             except Exception:
                                 pass
-                return "✓ Desactivada la reapertura automática de aplicaciones al iniciar sesión."
+                record_cleaning_event(0, 1, action="Optimización: Desactivada reapertura loginwindow")
+                return "✓ Desactivada la reapertura automática de aplicaciones al iniciar sesión (reversible)."
             except Exception as e:
                 return f"Aviso al ajustar loginwindow: {e}"
 
         elif action_key == "DISABLE_BG_SERVICES":
             uid = os.getuid()
             try:
+                svc_ids = [svc_id for svc_id, _ in cls.KNOWN_THIRD_PARTY_SERVICES]
+                record_disabled_background_items(
+                    services=svc_ids,
+                    plugins=["com.adobe.accmac.ACCFinderSync"],
+                )
                 subprocess.run(
                     ["pluginkit", "-e", "ignore", "-i", "com.adobe.accmac.ACCFinderSync"],
                     stderr=subprocess.DEVNULL,
                     check=False,
                     timeout=3,
                 )
-                targets = [f"user/{uid}/{svc_id}" for svc_id, _ in cls.KNOWN_THIRD_PARTY_SERVICES]
+                targets = [f"user/{uid}/{svc_id}" for svc_id in svc_ids]
                 subprocess.run(
                     ["launchctl", "disable"] + targets,
                     stderr=subprocess.DEVNULL,
                     check=False,
                     timeout=4,
                 )
-                return "✓ Extensiones pesadas del Finder y demonios en segundo plano deshabilitados."
+                record_cleaning_event(0, len(svc_ids), action="Optimización: Servicios en 2º plano deshabilitados")
+                return "✓ Extensiones pesadas del Finder y demonios en segundo plano deshabilitados (reversible)."
             except Exception as e:
                 return f"Aviso al desactivar servicios: {e}"
 
         elif action_key == "CLEAN_DESKTOP_LOOSE":
             desktop = expand_home("~/Desktop")
-            target_dir = os.path.join(desktop, "Archivos_no borrar")
+            target_dir = os.path.join(desktop, "Escritorio Organizado")
             os.makedirs(target_dir, exist_ok=True)
             moved = 0
-            loose_exts = {".png", ".jpg", ".jpeg", ".mp4", ".mov", ".zip", ".docx", ".pdf", ".af", ".webp"}
+            loose_exts = {".png", ".jpg", ".jpeg", ".mp4", ".mov", ".zip", ".docx", ".pdf", ".af", ".webp", ".heic"}
             try:
                 for entry in os.scandir(desktop):
                     if entry.is_file(follow_symlinks=False) and not entry.name.startswith("."):
@@ -646,8 +674,9 @@ class BootDiagnostics:
             except Exception:
                 pass
             if moved > 0:
-                return f"✓ Se agruparon {moved} archivo(s) multimedia sueltos en «Archivos_no borrar»."
-            return "✓ No había archivos multimedia sueltos adicionales en el Escritorio."
+                record_cleaning_event(0, moved, action=f"Organización de {moved} archivos del Escritorio")
+                return f"✓ Se agruparon {moved} archivo(s) sueltos en «~/Desktop/Escritorio Organizado»."
+            return "✓ No había archivos multimedia/documentos sueltos adicionales en el Escritorio."
 
         elif action_key == "OPEN_SPOTLIGHT_PREFS":
             try:
@@ -661,26 +690,11 @@ class BootDiagnostics:
         elif action_key == "OPTIMIZE_USB_AND_WALLPAPER":
             freed_aerials = 0
             try:
-                subprocess.run(
-                    ["defaults", "write", "com.apple.desktopservices", "DSDontWriteUSBStores", "-bool", "true"],
-                    check=False,
-                    timeout=3,
-                )
-                subprocess.run(
-                    ["defaults", "write", "com.apple.desktopservices", "DSDontWriteNetworkStores", "-bool", "true"],
-                    check=False,
-                    timeout=3,
-                )
-                subprocess.run(
-                    ["defaults", "write", "com.apple.AdLib", "allowApplePersonalizedAdvertising", "-bool", "false"],
-                    check=False,
-                    timeout=3,
-                )
-                subprocess.run(
-                    ["defaults", "write", "com.apple.finder", "DisableAllAnimations", "-bool", "true"],
-                    check=False,
-                    timeout=3,
-                )
+                apply_reversible_defaults_bool("com.apple.desktopservices", "DSDontWriteUSBStores", True)
+                apply_reversible_defaults_bool("com.apple.desktopservices", "DSDontWriteNetworkStores", True)
+                apply_reversible_defaults_bool("com.apple.AdLib", "allowApplePersonalizedAdvertising", False)
+                apply_reversible_defaults_bool("com.apple.finder", "DisableAllAnimations", True)
+
                 aerials_dir = expand_home("~/Library/Application Support/com.apple.wallpaper/aerials/videos")
                 if os.path.isdir(aerials_dir):
                     freed_aerials = fast_dir_size(aerials_dir)
@@ -698,10 +712,12 @@ class BootDiagnostics:
             except Exception:
                 pass
             if freed_aerials > 0:
+                record_cleaning_event(freed_aerials, 1, action="Optimización USB + Vídeos 4K Aerials")
                 return (
                     f"✓ E/S USB/Red optimizada, telemetría AdLib desactivada y {format_size(freed_aerials)} "
                     "de vídeos 4K Aerials enviados a la Papelera."
                 )
+            record_cleaning_event(0, 1, action="Optimización USB/Red y telemetría AdLib")
             return "✓ Escritura .DS_Store en discos USB/Red y telemetría publicitaria de arranque desactivadas."
 
         return "Acción completada."

@@ -6,12 +6,12 @@ ENV/
 # Artefactos de compilación de PyInstaller
 build/
 dist/
-*.spec
 
-# Cachés de Python
+# Cachés de Python y Pytest
 __pycache__/
 *.py[cod]
 *$py.class
+.pytest_cache/
 
 # Archivos del sistema macOS
 .DS_Store

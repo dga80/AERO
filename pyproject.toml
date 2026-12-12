@@ -1,0 +1,9 @@
+[project]
+name = "aero-macos"
+version = "2.0.0"
+description = "AERO macOS — APFS System Data Analyzer, Safe Cleaner, Live Telemetry & Antivirus"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
