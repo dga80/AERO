@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+from ctypes import byref, c_bool, c_char_p, c_int64, c_long, c_void_p, POINTER
 from dataclasses import dataclass
 from datetime import datetime
 from functools import lru_cache
@@ -84,12 +86,71 @@ def get_total_ram_label() -> str:
     return f"{max(1, gb)} GB"
 
 
-def get_apfs_disk_usage(path: str = "/") -> DiskUsageInfo:
-    """Returns real disk capacity, used bytes, and available bytes on the APFS container."""
+def _get_macos_volume_capacities(path: str) -> Optional[tuple[int, int]]:
+    """Queries macOS CoreFoundation for total and 'important usage' available bytes (matches Finder/Settings)."""
+    if platform.system() != "Darwin":
+        return None
     try:
-        usage = shutil.disk_usage(path)
-        total = max(1, usage.total)
-        free = max(0, usage.free)
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf.CFURLCreateFromFileSystemRepresentation.argtypes = [c_void_p, c_char_p, c_long, c_bool]
+        cf.CFURLCreateFromFileSystemRepresentation.restype = c_void_p
+        cf.CFURLCopyResourcePropertyForKey.argtypes = [
+            c_void_p,
+            c_void_p,
+            POINTER(c_void_p),
+            POINTER(c_void_p),
+        ]
+        cf.CFURLCopyResourcePropertyForKey.restype = c_bool
+        cf.CFNumberGetValue.argtypes = [c_void_p, c_long, POINTER(c_int64)]
+        cf.CFNumberGetValue.restype = c_bool
+        cf.CFRelease.argtypes = [c_void_p]
+
+        encoded = path.encode("utf-8")
+        url = cf.CFURLCreateFromFileSystemRepresentation(None, encoded, len(encoded), True)
+        if not url:
+            return None
+
+        kCFNumberSInt64Type = 4
+        try:
+            def _read_int_key(key_name: str) -> Optional[int]:
+                key = c_void_p.in_dll(cf, key_name)
+                val_ref = c_void_p()
+                err_ref = c_void_p()
+                ok = cf.CFURLCopyResourcePropertyForKey(url, key, byref(val_ref), byref(err_ref))
+                if ok and val_ref.value:
+                    num = c_int64()
+                    got = cf.CFNumberGetValue(val_ref, kCFNumberSInt64Type, byref(num))
+                    cf.CFRelease(val_ref)
+                    if got:
+                        return int(num.value)
+                if err_ref.value:
+                    cf.CFRelease(err_ref)
+                return None
+
+            total = _read_int_key("kCFURLVolumeTotalCapacityKey")
+            avail = _read_int_key("kCFURLVolumeAvailableCapacityForImportantUsageKey")
+            if total is not None and avail is not None and total > 0:
+                return total, avail
+        finally:
+            cf.CFRelease(url)
+    except Exception:
+        pass
+    return None
+
+
+def get_apfs_disk_usage(path: str = "/") -> DiskUsageInfo:
+    """Returns disk capacity, used bytes, and available bytes matching macOS System Settings."""
+    try:
+        macos_caps = _get_macos_volume_capacities(path)
+        if macos_caps is not None:
+            total, free = macos_caps
+        else:
+            usage = shutil.disk_usage(path)
+            total = usage.total
+            free = usage.free
+
+        total = max(1, total)
+        free = max(0, min(total, free))
         used = max(0, total - free)
         ratio = min(1.0, max(0.0, used / total))
         return DiskUsageInfo(
@@ -148,17 +209,18 @@ def abbreviate_path(path: str) -> str:
     return path
 
 
-def format_size(size_bytes: int) -> str:
-    """Formats bytes into human-readable KB, MB, or GB strings."""
+def format_size(size_bytes: int, decimal: bool = False) -> str:
+    """Formats bytes into human-readable KB, MB, or GB strings (binary by default, decimal for macOS disk display)."""
     if size_bytes <= 0:
         return "0 B"
-    gb = size_bytes / (1024 ** 3)
+    base = 1000 if decimal else 1024
+    gb = size_bytes / (base ** 3)
     if gb >= 1.0:
         return f"{gb:.2f} GB"
-    mb = size_bytes / (1024 ** 2)
+    mb = size_bytes / (base ** 2)
     if mb >= 0.1:
         return f"{mb:.1f} MB"
-    kb = size_bytes / 1024
+    kb = size_bytes / base
     if kb >= 1.0:
         return f"{kb:.0f} KB"
     return f"{size_bytes} B"

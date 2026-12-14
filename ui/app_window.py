@@ -571,7 +571,10 @@ class AeroSystemCleanerApp(ctk.CTk):
     def _format_disk_usage_text(du: DiskUsageInfo) -> str:
         if du.total_bytes <= 0:
             return "Disco APFS: Calculando..."
-        return f"Disco APFS: {format_size(du.free_bytes)} libres de {format_size(du.total_bytes)}"
+        return (
+            f"Disco APFS: {format_size(du.free_bytes, decimal=True)} libres "
+            f"de {format_size(du.total_bytes, decimal=True)}"
+        )
 
     def _refresh_trash_and_disk_async(self) -> None:
         """Reads Trash size, APFS disk space, and TCC access asynchronously on a worker thread."""

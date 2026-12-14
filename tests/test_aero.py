@@ -240,9 +240,12 @@ class AeroCoreTestSuite(unittest.TestCase):
     def test_helpers_and_modular_ui_imports(self) -> None:
         self.assertEqual(format_size(0), "0 B")
         self.assertEqual(format_size(1024 ** 3), "1.00 GB")
+        self.assertEqual(format_size(1000 ** 3, decimal=True), "1.00 GB")
         self.assertEqual(format_age(0), "")
         disk = get_apfs_disk_usage("/")
         self.assertGreater(disk.total_bytes, 0)
+        self.assertGreaterEqual(disk.free_bytes, 0)
+        self.assertLessEqual(disk.free_bytes, disk.total_bytes)
 
         scanner = SystemDataScanner()
         d1 = Path(self.tmp_dir.name) / "p1"
