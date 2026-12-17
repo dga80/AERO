@@ -26,8 +26,6 @@ python -m PyInstaller --noconfirm --clean ^
     --exclude-module pydoc ^
     --exclude-module doctest ^
     --exclude-module sqlite3 ^
-    --exclude-module email ^
-    --exclude-module http ^
     main.py
 
 if exist "dist\AERO.exe" (

@@ -52,27 +52,22 @@ class SystemDataScanner:
         report("Indexando programas instalados en Windows (Registro y Program Files)...", 0.05)
         self.app_detector.refresh_installed_apps()
 
-        report("Escaneando Módulo 1: Cachés de Windows, Temp, Shaders y Navegadores...", 0.12)
-        if not self._cancel_requested:
-            all_items.extend(self._scan_module_1_caches_and_logs(report))
-
-        report("Escaneando Módulo 2: Basura de Desarrollo e IA (pip, uv, npm, HuggingFace, Gradle)...", 0.34)
-        if not self._cancel_requested:
-            all_items.extend(self._scan_module_2_dev_junk(report))
-
-        report("Escaneando Módulo 3: Restos de Programas en AppData (> 150 MB y carpetas ocultas)...", 0.56)
-        if not self._cancel_requested:
-            all_items.extend(self._scan_module_3_app_remnants(report))
-
-        report("Escaneando Módulo 4: Descargas Pesadas (> 250 MB) y Puntos de Restauración...", 0.80)
+        report("Escaneando módulos del sistema en paralelo...", 0.15)
         tm_snapshots: list[str] = []
         if not self._cancel_requested:
-            dl_items, tm_snapshots = self._scan_module_4_downloads_and_tm(report)
-            all_items.extend(dl_items)
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                f1 = pool.submit(self._scan_module_1_caches_and_logs, report)
+                f2 = pool.submit(self._scan_module_2_dev_junk, report)
+                f3 = pool.submit(self._scan_module_3_app_remnants, report)
+                f4 = pool.submit(self._scan_module_4_downloads_and_tm, report)
+                f5 = pool.submit(self._scan_module_5_optimization)
 
-        report("Escaneando Módulo 5: Programas de Inicio y Optimización de Windows...", 0.90)
-        if not self._cancel_requested:
-            all_items.extend(self._scan_module_5_optimization())
+                all_items.extend(f1.result())
+                all_items.extend(f2.result())
+                all_items.extend(f3.result())
+                dl_items, tm_snapshots = f4.result()
+                all_items.extend(dl_items)
+                all_items.extend(f5.result())
 
         report("Calculando tamaño físico de la Papelera de reciclaje de Windows...", 0.96)
         trash_bytes = get_windows_trash_size() if not self._cancel_requested else 0
@@ -282,10 +277,11 @@ class SystemDataScanner:
             ),
         ]
 
-        # Dynamically discover additional profiles (Profile 1, Profile 2, etc.) for Chrome & Edge
+        # Dynamically discover additional profiles (Profile 1, Profile 2, etc.) for Chrome, Edge & Brave
         for browser_name, ud_path in [
             ("Google Chrome", r"%LOCALAPPDATA%\Google\Chrome\User Data"),
             ("Microsoft Edge", r"%LOCALAPPDATA%\Microsoft\Edge\User Data"),
+            ("Brave Browser", r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data"),
         ]:
             full_ud = expand_home(ud_path)
             if os.path.isdir(full_ud):
@@ -293,16 +289,21 @@ class SystemDataScanner:
                     with os.scandir(full_ud) as it:
                         for entry in it:
                             if entry.is_dir(follow_symlinks=False) and entry.name.startswith("Profile "):
-                                p_cache = os.path.join(entry.path, "Cache")
-                                if os.path.isdir(p_cache):
-                                    cache_targets.append(
-                                        (
-                                            f"{browser_name} ({entry.name}) — Caché Web",
-                                            p_cache,
-                                            f"Navegador ({browser_name})",
-                                            f"Caché web temporal del perfil {entry.name}. No borra contraseñas ni sesiones.",
+                                for sub_label, sub_rel in [
+                                    ("Caché Web", "Cache"),
+                                    ("Code Cache", "Code Cache"),
+                                    ("Service Worker", os.path.join("Service Worker", "CacheStorage")),
+                                ]:
+                                    p_cache = os.path.join(entry.path, sub_rel)
+                                    if os.path.isdir(p_cache):
+                                        cache_targets.append(
+                                            (
+                                                f"{browser_name} ({entry.name}) — {sub_label}",
+                                                p_cache,
+                                                f"Navegador ({browser_name})",
+                                                f"{sub_label} temporal del perfil {entry.name}. No borra contraseñas ni sesiones.",
+                                            )
                                         )
-                                    )
                 except Exception:
                     pass
 

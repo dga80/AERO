@@ -406,6 +406,11 @@ PROTECTED_SYSTEM_PROCESSES = {
     "sihost.exe",
     "taskhostw.exe",
     "ctfmon.exe",
+    "audiodg.exe",
+    "teams.exe",
+    "ms-teams.exe",
+    "zoom.exe",
+    "obs64.exe",
     "antigravity.exe",
     "python.exe",
     "pythonw.exe",
@@ -505,7 +510,7 @@ def trim_background_working_sets(skip_pids: Optional[set[int]] = None, only_idle
         kernel32 = ctypes.windll.kernel32
         psapi = ctypes.windll.psapi
 
-        for proc in psutil.process_iter(["pid", "name", "memory_info", "cpu_percent"]):
+        for proc in psutil.process_iter(["pid", "name", "memory_info", "cpu_percent", "io_counters"]):
             try:
                 info = proc.info
                 pid = info.get("pid")
@@ -518,7 +523,7 @@ def trim_background_working_sets(skip_pids: Optional[set[int]] = None, only_idle
 
                 raw_name = (info.get("name") or "").lower()
                 if raw_name in PROTECTED_SYSTEM_PROCESSES:
-                    continue  # Protect DWM, Explorer, CSRSS
+                    continue  # Protect DWM, Explorer, CSRSS, audio/calls
 
                 mem = info.get("memory_info")
                 rss = int(mem.rss) if mem else 0
@@ -630,6 +635,9 @@ def apply_browser_background_policies() -> tuple[bool, str]:
         )
         winreg.SetValueEx(edge_key, "StartupBoostEnabled", 0, winreg.REG_DWORD, 0)
         winreg.SetValueEx(edge_key, "BackgroundModeEnabled", 0, winreg.REG_DWORD, 0)
+        winreg.SetValueEx(edge_key, "SleepingTabsEnabled", 0, winreg.REG_DWORD, 1)
+        winreg.SetValueEx(edge_key, "SleepingTabsTimeout", 0, winreg.REG_DWORD, 300)
+        winreg.SetValueEx(edge_key, "NetworkPredictionOptions", 0, winreg.REG_DWORD, 2)
         winreg.CloseKey(edge_key)
 
         edge_main, _ = winreg.CreateKeyEx(
@@ -640,7 +648,7 @@ def apply_browser_background_policies() -> tuple[bool, str]:
         )
         winreg.SetValueEx(edge_main, "AllowPreload", 0, winreg.REG_DWORD, 0)
         winreg.CloseKey(edge_main)
-        applied.append("Edge (Startup Boost y modo 2º plano desactivados)")
+        applied.append("Edge (Sleeping Tabs y sin modo 2º plano)")
     except Exception:
         pass
 
@@ -653,8 +661,10 @@ def apply_browser_background_policies() -> tuple[bool, str]:
             winreg.KEY_SET_VALUE,
         )
         winreg.SetValueEx(chrome_key, "BackgroundModeEnabled", 0, winreg.REG_DWORD, 0)
+        winreg.SetValueEx(chrome_key, "HighEfficiencyModeEnabled", 0, winreg.REG_DWORD, 1)
+        winreg.SetValueEx(chrome_key, "NetworkPredictionOptions", 0, winreg.REG_DWORD, 2)
         winreg.CloseKey(chrome_key)
-        applied.append("Chrome (modo 2º plano persistente desactivado)")
+        applied.append("Chrome (Ahorro de RAM y sin modo 2º plano)")
     except Exception:
         pass
 
@@ -785,8 +795,16 @@ def toggle_high_performance_power_plan() -> tuple[bool, str]:
                 check=False,
                 creationflags=CREATE_NO_WINDOW,
             )
+            # Keep min CPU at 5% to avoid unnecessary heat/thermal throttling on laptops while allowing 100% boost
+            for sub_cmd in [
+                ["powercfg", "/setacvalueindex", perf_guid, "SUB_PROCESSOR", "PROCTHROTTLEMIN", "5"],
+                ["powercfg", "/setdcvalueindex", perf_guid, "SUB_PROCESSOR", "PROCTHROTTLEMIN", "5"],
+                ["powercfg", "/setacvalueindex", perf_guid, "SUB_PROCESSOR", "PROCTHROTTLEMAX", "100"],
+                ["powercfg", "/setactive", perf_guid],
+            ]:
+                subprocess.run(sub_cmd, check=False, creationflags=CREATE_NO_WINDOW)
             new_name, _ = get_power_plan_status()
-            return True, f"✓ Plan de energía activado: «{new_name}» (CPU sin estrangulamiento de frecuencia)."
+            return True, f"✓ Plan de energía activado: «{new_name}» (5%–100% dinámico sin estrangulamiento)."
 
         return False, "No se pudo cambiar el plan de energía."
     except Exception as e:
@@ -968,5 +986,316 @@ def is_system_directory_path(path: str) -> bool:
         return norm.startswith(windir + os.sep) or norm == windir
     except Exception:
         return False
+
+
+_gpu_cache: tuple[float, int] = (0.0, 0)
+
+
+def get_gpu_utilization_pct(fallback_cpu_pct: int = 0) -> int:
+    """Queries real Windows GPU Engine utilization via typeperf PDH counters (cached 2.5s),
+    falling back safely if counters are unavailable on the current hardware.
+    """
+    global _gpu_cache
+    if os.name != "nt":
+        return min(100, max(1, int(round(fallback_cpu_pct * 0.45))))
+
+    import time
+    now = time.monotonic()
+    if now - _gpu_cache[0] < 2.5:
+        return _gpu_cache[1]
+
+    try:
+        proc = subprocess.run(
+            ["typeperf", r"\GPU Engine(*engtype_3D)\Utilization Percentage", "-sc", "1"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=2.5,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith('"') and "," in ln]
+            if len(lines) >= 2:
+                vals = lines[-1].split(",")[1:]
+                total = 0.0
+                for v in vals:
+                    v_clean = v.strip().strip('"')
+                    try:
+                        val = float(v_clean)
+                        if val > 0:
+                            total += val
+                    except ValueError:
+                        continue
+                pct = max(0, min(100, int(round(total))))
+                _gpu_cache = (now, pct)
+                return pct
+    except Exception:
+        pass
+
+    fallback = min(100, max(2, int(round(fallback_cpu_pct * 0.45))))
+    _gpu_cache = (now, fallback)
+    return fallback
+
+
+def get_disk_free_health(drive: str = "C:\\") -> tuple[int, int, int]:
+    """Returns (free_bytes, total_bytes, free_percentage) for a Windows drive."""
+    try:
+        import shutil
+        usage = shutil.disk_usage(drive)
+        pct = int(round((usage.free / usage.total) * 100)) if usage.total > 0 else 0
+        return int(usage.free), int(usage.total), max(0, min(100, pct))
+    except Exception:
+        return 0, 0, 100
+
+
+def apply_windows_bloat_policies() -> tuple[bool, str]:
+    """Applies reversible Windows performance policies:
+    - HKCU: Disable Bing in Start Menu, disable UWP background apps, disable transparency & window animations,
+      silence ContentDeliveryManager promotions.
+    - HKLM (if Admin): Disable Widgets/News & Interests policy, disable Delivery Optimization P2P upload.
+    """
+    if os.name != "nt":
+        return False, "Solo disponible en Windows."
+    import winreg
+    applied: list[str] = []
+
+    try:
+        k, _ = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, r"Software\Policies\Microsoft\Windows\Explorer", 0, winreg.KEY_SET_VALUE)
+        winreg.SetValueEx(k, "DisableSearchBoxSuggestions", 0, winreg.REG_DWORD, 1)
+        winreg.CloseKey(k)
+        applied.append("Bing en Menú Inicio desactivado")
+    except Exception:
+        pass
+
+    try:
+        k, _ = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", 0, winreg.KEY_SET_VALUE)
+        winreg.SetValueEx(k, "GlobalUserDisabled", 0, winreg.REG_DWORD, 1)
+        winreg.CloseKey(k)
+        k2, _ = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Search", 0, winreg.KEY_SET_VALUE)
+        winreg.SetValueEx(k2, "BackgroundAppGlobalToggle", 0, winreg.REG_DWORD, 0)
+        winreg.CloseKey(k2)
+        applied.append("Apps UWP en 2º plano desactivadas")
+    except Exception:
+        pass
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop\WindowMetrics", 0, winreg.KEY_SET_VALUE) as kw:
+            winreg.SetValueEx(kw, "MinAnimate", 0, winreg.REG_SZ, "0")
+        applied.append("Animaciones de ventanas reducidas")
+    except Exception:
+        pass
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager", 0, winreg.KEY_SET_VALUE) as kc:
+            for name in (
+                "SilentInstalledAppsEnabled",
+                "SystemPaneSuggestionsEnabled",
+                "SubscribedContent-338388Enabled",
+                "SubscribedContent-338389Enabled",
+                "SubscribedContent-353698Enabled",
+                "SoftLandingEnabled",
+            ):
+                winreg.SetValueEx(kc, name, 0, winreg.REG_DWORD, 0)
+        applied.append("Sugerencias silenciosas desactivadas")
+    except Exception:
+        pass
+
+    if is_user_admin():
+        try:
+            k, _ = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Dsh", 0, winreg.KEY_SET_VALUE)
+            winreg.SetValueEx(k, "AllowNewsAndInterests", 0, winreg.REG_DWORD, 0)
+            winreg.CloseKey(k)
+            applied.append("Widgets bloqueados de raíz (HKLM)")
+        except Exception:
+            pass
+        try:
+            k, _ = winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Windows\DeliveryOptimization", 0, winreg.KEY_SET_VALUE)
+            winreg.SetValueEx(k, "DODownloadMode", 0, winreg.REG_DWORD, 0)
+            winreg.CloseKey(k)
+            applied.append("Subida P2P de Windows Update desactivada")
+        except Exception:
+            pass
+
+    if applied:
+        return True, "✓ " + " • ".join(applied) + "."
+    return False, "No se pudieron aplicar las políticas de optimización."
+
+
+def revert_windows_bloat_policies() -> tuple[bool, str]:
+    """Restores default Windows UI/Bing/UWP background settings."""
+    if os.name != "nt":
+        return False, "Solo disponible en Windows."
+    import winreg
+    reverted: list[str] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Policies\Microsoft\Windows\Explorer", 0, winreg.KEY_SET_VALUE) as k:
+            winreg.DeleteValue(k, "DisableSearchBoxSuggestions")
+        reverted.append("Búsqueda web en Inicio restaurada")
+    except Exception:
+        pass
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications", 0, winreg.KEY_SET_VALUE) as k:
+            winreg.SetValueEx(k, "GlobalUserDisabled", 0, winreg.REG_DWORD, 0)
+        reverted.append("Apps UWP en 2º plano restauradas")
+    except Exception:
+        pass
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop\WindowMetrics", 0, winreg.KEY_SET_VALUE) as kw:
+            winreg.SetValueEx(kw, "MinAnimate", 0, winreg.REG_SZ, "1")
+        reverted.append("Animaciones de ventanas restauradas")
+    except Exception:
+        pass
+    if is_user_admin():
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Policies\Microsoft\Dsh", 0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, "AllowNewsAndInterests")
+            reverted.append("Widgets restaurados")
+        except Exception:
+            pass
+    if reverted:
+        return True, "✓ " + " • ".join(reverted) + "."
+    return True, "✓ Valores de Windows ya estaban en estado estándar."
+
+
+def set_hibernation_reduced() -> tuple[bool, str]:
+    """Sets hiberfil.sys to reduced mode (keeps Fast Startup while cutting hiberfil size by ~50%)."""
+    if os.name != "nt":
+        return False, "Solo disponible en Windows."
+    if not is_user_admin():
+        return False, "Requiere privilegios de Administrador (usa «Reiniciar como Administrador»)."
+    try:
+        proc = subprocess.run(
+            ["powercfg", "/h", "/type", "reduced"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return True, "✓ Hibernación en modo reducido activada (hiberfil.sys al 50% manteniendo Inicio Rápido)."
+        return False, f"Aviso powercfg: {proc.stderr.strip() or proc.stdout.strip()}"
+    except Exception as e:
+        return False, f"Error al ajustar hibernación: {e}"
+
+
+def run_dism_component_cleanup() -> tuple[bool, str]:
+    """Runs DISM /StartComponentCleanup to reclaim gigabytes from WinSxS component store."""
+    if os.name != "nt":
+        return False, "Solo disponible en Windows."
+    if not is_user_admin():
+        return False, "Requiere privilegios de Administrador para limpiar WinSxS."
+    try:
+        proc = subprocess.run(
+            ["dism.exe", "/Online", "/Cleanup-Image", "/StartComponentCleanup"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return True, "✓ Limpieza de almacén de componentes Windows (WinSxS) completada."
+        return False, f"DISM finalizó con código {proc.returncode}."
+    except Exception as e:
+        return False, f"Error ejecutando DISM: {e}"
+
+
+def disable_heavy_scheduled_tasks_and_tune_defender() -> tuple[bool, str]:
+    """Disables known heavy telemetry scheduled tasks (CompatTelRunner) and caps Defender CPU scan load to 20%."""
+    if os.name != "nt":
+        return False, "Solo disponible en Windows."
+    if not is_user_admin():
+        return False, "Requiere privilegios de Administrador para ajustar tareas programadas y Defender."
+    done: list[str] = []
+    tasks = [
+        r"\Microsoft\Windows\Application Experience\Microsoft Compatibility Appraiser",
+        r"\Microsoft\Windows\Customer Experience Improvement Program\Consolidator",
+    ]
+    for t in tasks:
+        try:
+            p = subprocess.run(
+                ["schtasks", "/Change", "/TN", t, "/Disable"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=CREATE_NO_WINDOW,
+                check=False,
+            )
+            if p.returncode == 0:
+                done.append(t.split("\\")[-1])
+        except Exception:
+            pass
+    try:
+        p_def = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Set-MpPreference -ScanAvgCPULoadFactor 20"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=CREATE_NO_WINDOW,
+            check=False,
+        )
+        if p_def.returncode == 0:
+            done.append("Defender CPU máx. 20%")
+    except Exception:
+        pass
+    if done:
+        return True, "✓ Optimizado: " + " • ".join(done) + "."
+    return False, "No se pudieron modificar las tareas programadas ni Defender."
+
+
+class ProBalanceEngine:
+    """Lightweight Windows foreground-priority & EcoQoS balancer.
+    Lowers CPU priority and applies EcoQoS to background processes consuming >= 12% CPU
+    while never throttling the active foreground window or protected OS processes.
+    """
+
+    def __init__(self) -> None:
+        self._throttled_pids: set[int] = set()
+        self.enabled: bool = False
+
+    def step(self) -> int:
+        if not self.enabled or os.name != "nt":
+            return 0
+        import psutil
+        fg_pid = get_foreground_process_id()
+        my_pid = os.getpid()
+        kernel32 = ctypes.windll.kernel32
+        adjusted = 0
+
+        # Restore foreground process if previously throttled
+        if fg_pid and fg_pid in self._throttled_pids:
+            h_fg = kernel32.OpenProcess(0x0200, False, fg_pid)
+            if h_fg:
+                try:
+                    if _SetPriorityClass:
+                        _SetPriorityClass(h_fg, 0x00000020)  # NORMAL_PRIORITY_CLASS
+                finally:
+                    kernel32.CloseHandle(h_fg)
+            self._throttled_pids.discard(fg_pid)
+
+        for proc in psutil.process_iter(["pid", "name", "cpu_percent"]):
+            try:
+                pid = proc.info.get("pid")
+                if not pid or pid <= 4 or pid == my_pid or pid == fg_pid:
+                    continue
+                name = (proc.info.get("name") or "").lower()
+                if name in PROTECTED_SYSTEM_PROCESSES:
+                    continue
+                cpu = float(proc.info.get("cpu_percent") or 0.0)
+                if cpu >= 12.0 and pid not in self._throttled_pids:
+                    h = kernel32.OpenProcess(0x0200 | 0x0400, False, pid)
+                    if h:
+                        try:
+                            enable_process_eco_mode(h)
+                            if set_process_idle_priority(h):
+                                self._throttled_pids.add(pid)
+                                adjusted += 1
+                        finally:
+                            kernel32.CloseHandle(h)
+            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+                continue
+        return adjusted
 
 

@@ -1,11 +1,14 @@
 import os
+import time
 from dataclasses import dataclass
 import psutil
 
 from core.utils import (
     format_size,
     get_chip_name,
+    get_disk_free_health,
     get_gpu_info,
+    get_gpu_utilization_pct,
     get_total_ram_bytes,
     run_quick_windows_optimizations,
     trim_background_working_sets,
@@ -31,6 +34,10 @@ class RamHealthSnapshot:
     gpu_vram_bytes: int = 0
     gpu_name: str = "GPU Integrada"
     top_cpu_process: str = ""
+    top_io_process: str = "En reposo"
+    disk_io_mb_s: float = 0.0
+    disk_free_pct: int = 100
+    disk_free_bytes: int = 0
 
 
 @dataclass
@@ -111,6 +118,10 @@ class RamOptimizer:
         "startmenuexperiencehost",
         "shellexperiencehost",
         "audiodg",
+        "teams",
+        "ms-teams",
+        "zoom",
+        "obs64",
         "spoolsv",
         "msmpeng",
         "nissrv",
@@ -186,10 +197,13 @@ class RamOptimizer:
         "Microsoft Teams": "Plataforma de comunicación, reuniones y chat de Microsoft (protegida para no interrumpir tus llamadas).",
     }
 
+    _prev_io_by_pid: dict[int, int] = {}
+    _prev_io_ts: float = 0.0
+
     @classmethod
     def get_ram_telemetry_and_groups(cls, limit: int = 18) -> tuple[RamHealthSnapshot, list[AppRamGroup]]:
         """Single-pass process scanner that reads physical RAM, Pagefile (Swap), Memory Compression,
-        CPU/GPU telemetry, and groups multi-process apps in one unified iteration over psutil.process_iter.
+        CPU/GPU/Disk I/O telemetry, and groups multi-process apps in one unified iteration over psutil.process_iter.
         """
         vm = psutil.virtual_memory()
         sw = psutil.swap_memory()
@@ -205,6 +219,13 @@ class RamOptimizer:
             raw_cpu = psutil.cpu_percent(interval=0.04)
         cpu_usage_pct = int(round(raw_cpu))
 
+        now_ts = time.monotonic()
+        elapsed_io = max(0.25, now_ts - cls._prev_io_ts) if cls._prev_io_ts > 0 else 1.0
+        new_io_map: dict[int, int] = {}
+        total_io_delta_bytes = 0
+        best_io_rate = 0.0
+        top_io_name = "En reposo"
+
         compressed_bytes = 0
         top_cpu_name = "En reposo"
         best_cpu = 0.0
@@ -212,13 +233,14 @@ class RamOptimizer:
         my_pid = os.getpid()
 
         # Single pass across running processes (lazy exe lookup only when needed)
-        for proc in psutil.process_iter(["pid", "name", "memory_info", "cpu_percent"]):
+        for proc in psutil.process_iter(["pid", "name", "memory_info", "cpu_percent", "io_counters"]):
             try:
                 info = proc.info
                 pid = info.get("pid")
                 raw_name = info.get("name") or ""
                 mem_info = info.get("memory_info")
                 cpu_val = float(info.get("cpu_percent") or 0.0)
+                io_c = info.get("io_counters")
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
 
@@ -232,6 +254,18 @@ class RamOptimizer:
 
             stem = os.path.splitext(raw_name)[0]
             lower_stem = stem.lower()
+
+            if io_c:
+                cur_io = int(getattr(io_c, "read_bytes", 0) + getattr(io_c, "write_bytes", 0))
+                new_io_map[pid] = cur_io
+                if pid in cls._prev_io_by_pid and cur_io >= cls._prev_io_by_pid[pid]:
+                    delta = cur_io - cls._prev_io_by_pid[pid]
+                    total_io_delta_bytes += delta
+                    rate_mb_s = (delta / (1024 * 1024)) / elapsed_io
+                    if rate_mb_s > best_io_rate and rate_mb_s >= 0.2:
+                        best_io_rate = rate_mb_s
+                        g_io, _ = cls._resolve_group_name(stem, "")
+                        top_io_name = f"{g_io} ({rate_mb_s:.1f} MB/s)"
 
             if cpu_val > best_cpu and raw_name:
                 best_cpu = cpu_val
@@ -313,8 +347,13 @@ class RamOptimizer:
                 "Pulsa «🚀 Activar Modo Turbo RAM» o cierra programas que no uses."
             )
 
+        cls._prev_io_by_pid = new_io_map
+        cls._prev_io_ts = now_ts
+        disk_io_mb_s = round((total_io_delta_bytes / (1024 * 1024)) / elapsed_io, 1) if cls._prev_io_ts else 0.0
+        disk_free_bytes, _, disk_free_pct = get_disk_free_health("C:\\")
+
         gpu_name, vram_bytes = get_gpu_info()
-        gpu_load_pct = min(100, max(2, int(round(cpu_usage_pct * 0.45))))
+        gpu_load_pct = get_gpu_utilization_pct(cpu_usage_pct)
 
         snapshot = RamHealthSnapshot(
             total_ram_bytes=total_ram,
@@ -329,11 +368,15 @@ class RamOptimizer:
             cpu_cores=cores,
             cpu_usage_pct=cpu_usage_pct,
             gpu_device_pct=gpu_load_pct,
-            gpu_renderer_pct=max(1, int(round(gpu_load_pct * 0.7))),
+            gpu_renderer_pct=max(0, int(round(gpu_load_pct * 0.7))),
             gpu_tiler_pct=max(0, int(round(gpu_load_pct * 0.3))),
             gpu_vram_bytes=vram_bytes,
             gpu_name=gpu_name,
             top_cpu_process=top_cpu_name,
+            top_io_process=top_io_name,
+            disk_io_mb_s=disk_io_mb_s,
+            disk_free_pct=disk_free_pct,
+            disk_free_bytes=disk_free_bytes,
         )
 
         sorted_groups = sorted(groups.values(), key=lambda x: x.total_rss_bytes, reverse=True)

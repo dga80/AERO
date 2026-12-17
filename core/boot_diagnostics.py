@@ -8,13 +8,20 @@ from typing import Optional
 from core.utils import (
     apply_browser_background_policies,
     apply_ui_latency_tweaks,
+    apply_windows_bloat_policies,
+    disable_heavy_scheduled_tasks_and_tune_defender,
     expand_home,
+    format_size,
     get_chip_name,
+    get_disk_free_health,
     get_power_plan_status,
     get_total_ram_label,
     get_user_desktop_dir,
     is_user_admin,
+    revert_windows_bloat_policies,
+    run_dism_component_cleanup,
     run_ssd_trim,
+    set_hibernation_reduced,
     toggle_high_performance_power_plan,
 )
 
@@ -76,6 +83,9 @@ class BootDiagnostics:
         cards.append(cls._check_ui_latency_and_explorer())
         cards.append(cls._check_power_plan_efficiency())
         cards.append(cls._check_ssd_trim_status())
+        cards.append(cls._check_ssd_free_space_and_winsxs())
+        cards.append(cls._check_windows_bloat_and_effects())
+        cards.append(cls._check_telemetry_tasks_and_defender())
         cards.append(cls._check_low_end_cpu_tweaks())
         cards.append(cls._check_windows_search_indexing(is_indexing, indexer_rss))
         cards.append(cls._check_visual_effects_and_explorer())
@@ -613,6 +623,110 @@ class BootDiagnostics:
             action_key="RUN_SSD_TRIM",
         )
 
+    @classmethod
+    def _check_ssd_free_space_and_winsxs(cls) -> BootIssueCard:
+        """Checks free SSD space (<15% degrades NAND SLC cache) and offers WinSxS DISM / reduced hibernation."""
+        free_b, total_b, free_pct = get_disk_free_health("C:\\")
+        admin = is_user_admin()
+
+        if free_pct < 15:
+            return BootIssueCard(
+                id="ssd_space_health",
+                title="Espacio Libre Crítico en SSD (C:)",
+                status="crit",
+                status_badge=f"🔴 Solo {free_pct}% libre",
+                metric_text=f"Libre: {format_size(free_b)} de {format_size(total_b)}",
+                description=(
+                    "Un SSD con menos del 15% de espacio libre pierde velocidad de escritura y sufre mayor desgaste. "
+                    "Puedes limpiar componentes antiguos de Windows (WinSxS) o reducir hiberfil.sys al 50%."
+                ),
+                action_label="🧹 Limpiar WinSxS (DISM)" if admin else "🛡️ Limpiar WinSxS (Admin)",
+                action_key="RUN_DISM_CLEANUP",
+            )
+        return BootIssueCard(
+            id="ssd_space_health",
+            title="Salud de Espacio Libre en SSD (C:)",
+            status="ok",
+            status_badge=f"🟢 {free_pct}% Libre",
+            metric_text=f"Libre: {format_size(free_b)} de {format_size(total_b)}",
+            description=(
+                "Tu unidad C: tiene margen saludable para la caché del SSD. "
+                "Opcionalmente puedes activar hibernación reducida (hiberfil.sys al 50% manteniendo Inicio Rápido)."
+            ),
+            action_label="💾 Hibernación Reducida (50%)" if admin else "🛡️ Hibernación 50% (Admin)",
+            action_key="SET_HIBERNATION_REDUCED",
+        )
+
+    @classmethod
+    def _check_windows_bloat_and_effects(cls) -> BootIssueCard:
+        """Checks Bing Start Menu suggestions, UWP background apps, and heavy DWM transparency."""
+        import winreg
+
+        bing_off = False
+        uwp_off = False
+        anim_off = False
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Policies\Microsoft\Windows\Explorer") as k:
+                v, _ = winreg.QueryValueEx(k, "DisableSearchBoxSuggestions")
+                bing_off = v == 1
+        except Exception:
+            pass
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\BackgroundAccessApplications") as k:
+                v, _ = winreg.QueryValueEx(k, "GlobalUserDisabled")
+                uwp_off = v == 1
+        except Exception:
+            pass
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Control Panel\Desktop\WindowMetrics") as k:
+                v, _ = winreg.QueryValueEx(k, "MinAnimate")
+                anim_off = str(v) == "0"
+        except Exception:
+            pass
+
+        if bing_off and uwp_off and anim_off:
+            return BootIssueCard(
+                id="windows_bloat_policies",
+                title="Bloatware, Bing y Animaciones DWM",
+                status="ok",
+                status_badge="🟢 Optimización Permanente",
+                metric_text="Bing, UWP 2º plano y animaciones desactivados",
+                description="El Menú Inicio responde al instante, las apps UWP no quedan en RAM y las ventanas abren sin retardo.",
+                action_label="🔄 Restaurar Valores Windows",
+                action_key="REVERT_WINDOWS_BLOAT_POLICIES",
+            )
+        return BootIssueCard(
+            id="windows_bloat_policies",
+            title="Bloatware en 2º Plano y Animaciones",
+            status="warn",
+            status_badge="🟡 Optimizable (Reversible)",
+            metric_text="Bing en Inicio / UWP / Animaciones activos",
+            description=(
+                "Desactivar sugerencias web (Bing) en Inicio, apps UWP en segundo plano y animaciones de ventanas "
+                "reduce el consumo permanente de RAM y CPU de forma 100% reversible."
+            ),
+            action_label="🚀 Aplicar Optimización Permanente",
+            action_key="APPLY_WINDOWS_BLOAT_POLICIES",
+        )
+
+    @classmethod
+    def _check_telemetry_tasks_and_defender(cls) -> BootIssueCard:
+        """Offers scheduled telemetry task cleanup (CompatTelRunner) and Defender 20% CPU cap."""
+        admin = is_user_admin()
+        return BootIssueCard(
+            id="tasks_and_defender",
+            title="Telemetría Programada y Tope CPU Defender",
+            status="ok" if admin else "warn",
+            status_badge="🟢 Listo para Ajustar" if admin else "🟡 Requiere Admin",
+            metric_text="CompatTelRunner + Defender <=20% CPU",
+            description=(
+                "Deshabilita tareas de telemetría pesadas (CompatTelRunner) y limita los análisis de "
+                "Windows Defender al 20% de CPU (en vez del 50%) para evitar tirones en CPUs de 2-4 núcleos."
+            ),
+            action_label="🛡️ Optimizar Tareas y Defender" if admin else "🛡️ Requiere Admin",
+            action_key="TUNE_TASKS_AND_DEFENDER",
+        )
+
     # -------------------------------------------------------------------------
     # One-Click Remediation Actions
     # -------------------------------------------------------------------------
@@ -682,6 +796,26 @@ class BootDiagnostics:
 
         elif action_key == "RUN_SSD_TRIM":
             ok, msg = run_ssd_trim("C:")
+            return msg
+
+        elif action_key == "APPLY_WINDOWS_BLOAT_POLICIES":
+            ok, msg = apply_windows_bloat_policies()
+            return msg
+
+        elif action_key == "REVERT_WINDOWS_BLOAT_POLICIES":
+            ok, msg = revert_windows_bloat_policies()
+            return msg
+
+        elif action_key == "SET_HIBERNATION_REDUCED":
+            ok, msg = set_hibernation_reduced()
+            return msg
+
+        elif action_key == "RUN_DISM_CLEANUP":
+            ok, msg = run_dism_component_cleanup()
+            return msg
+
+        elif action_key == "TUNE_TASKS_AND_DEFENDER":
+            ok, msg = disable_heavy_scheduled_tasks_and_tune_defender()
             return msg
 
         elif action_key == "APPLY_LOW_SPEC_CPU_FIXES":

@@ -10,6 +10,7 @@ from core.ram_optimizer import AppRamGroup, RamHealthSnapshot, RamOptimizer
 from ui.security_window import SecurityScannerWindow
 from core.scanner import SystemDataScanner
 from core.utils import (
+    ProBalanceEngine,
     empty_windows_trash,
     format_size,
     get_chip_name,
@@ -343,6 +344,8 @@ class AeroSystemCleanerApp(ctk.CTk):
 
         # State
         self.scanner = SystemDataScanner()
+        self.pro_balance = ProBalanceEngine()
+        self.pro_balance_var = ctk.BooleanVar(value=False)
         self.ui_queue: queue.Queue = queue.Queue()
         self.is_busy = False
 
@@ -374,6 +377,7 @@ class AeroSystemCleanerApp(ctk.CTk):
         # Load initial RAM & Boot Telemetry in background
         self._refresh_ram_data_async(render_when_done=False)
         self._refresh_boot_diagnostics_async(render_when_done=False)
+        self._schedule_pro_balance_tick()
 
     # -------------------------------------------------------------------------
     # Layout Construction
@@ -873,8 +877,32 @@ class AeroSystemCleanerApp(ctk.CTk):
                 text, val = latest_progress
                 self.status_label.configure(text=text)
                 self.progress_bar.set(val)
-            delay_ms = 55 if self.is_busy else 180
+            try:
+                is_minimized = self.state() == "iconic"
+            except Exception:
+                is_minimized = False
+            delay_ms = 55 if self.is_busy else (600 if is_minimized else 180)
             self.after(delay_ms, self._poll_ui_queue)
+
+    def _toggle_pro_balance(self) -> None:
+        enabled = bool(self.pro_balance_var.get())
+        self.pro_balance.enabled = enabled
+        if enabled:
+            self.status_label.configure(
+                text="⚖️ Auto-Balanceo EcoQoS activado: los procesos pesados en 2º plano cederán CPU a tu ventana activa."
+            )
+        else:
+            self.status_label.configure(text="Auto-Balanceo EcoQoS pausado.")
+
+    def _schedule_pro_balance_tick(self) -> None:
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+        if self.pro_balance.enabled:
+            threading.Thread(target=self.pro_balance.step, daemon=True).start()
+        self.after(3500, self._schedule_pro_balance_tick)
 
     def _refresh_boot_diagnostics_async(
         self, render_when_done: bool = True, custom_status: Optional[str] = None
@@ -1260,7 +1288,17 @@ class AeroSystemCleanerApp(ctk.CTk):
             height=30,
             corner_radius=7,
             command=lambda: self._refresh_ram_data_async(render_when_done=True),
-        ).pack()
+        ).pack(pady=(0, 6))
+
+        ctk.CTkSwitch(
+            btn_col,
+            text="⚖️ Auto-Balanceo EcoQoS",
+            variable=self.pro_balance_var,
+            command=self._toggle_pro_balance,
+            font=ctk.CTkFont(family=FONT_TEXT, size=11, weight="bold"),
+            text_color=COLOR_TEXT_PRIMARY,
+            progress_color=COLOR_ACCENT_BLUE,
+        ).pack(anchor="w")
 
         # 3-Column Bento Grid: RAM | CPU | GPU
         bento_grid = ctk.CTkFrame(self.results_scroll, fg_color="transparent")
@@ -1312,11 +1350,39 @@ class AeroSystemCleanerApp(ctk.CTk):
             parent=bento_grid,
             col=2,
             title=f"🎮 {health.gpu_name[:26].upper()}",
-            main_value=f"{health.gpu_device_pct}% Estimado Gráficos",
+            main_value=f"{health.gpu_device_pct}% Uso Gráficos",
             sub_value=f"3D: {health.gpu_renderer_pct}% • Vídeo: {health.gpu_tiler_pct}%{vram_str}",
             progress=gpu_ratio,
             bar_color=gpu_color,
         )
+
+        # Compact SSD I/O & Free Space Health Strip
+        ssd_color = (
+            COLOR_DANGER_RED
+            if health.disk_free_pct < 15
+            else COLOR_WARNING_AMBER
+            if health.disk_io_mb_s >= 40.0
+            else COLOR_SUCCESS_GREEN
+        )
+        ssd_strip = ctk.CTkFrame(
+            self.results_scroll,
+            fg_color=COLOR_BG_CARD,
+            corner_radius=8,
+            border_width=1,
+            border_color=COLOR_BORDER,
+        )
+        ssd_strip.pack(fill="x", padx=8, pady=(0, 10))
+        ctk.CTkLabel(
+            ssd_strip,
+            text=(
+                f"💽 SSD (C:):  Actividad I/O {health.disk_io_mb_s:.1f} MB/s  •  "
+                f"Top Disco: {health.top_io_process}  •  "
+                f"Espacio Libre: {health.disk_free_pct}% ({format_size(health.disk_free_bytes)})"
+            ),
+            font=ctk.CTkFont(family=FONT_TEXT, size=12, weight="bold"),
+            text_color=ssd_color,
+            anchor="w",
+        ).pack(fill="x", padx=14, pady=8)
 
         # Section subtitle
         ctk.CTkLabel(

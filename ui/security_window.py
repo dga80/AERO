@@ -78,13 +78,25 @@ class SecurityScannerWindow(ctk.CTkToplevel):
 
         self.quick_scan_btn = ctk.CTkButton(
             btn_row,
-            text="⚡ Escaneo Rápido (Temp, Descargas, Inicio)",
+            text="⚡ Escaneo Rápido",
             fg_color=COLOR_ACCENT,
             font=ctk.CTkFont(size=13, weight="bold"),
             height=36,
-            command=lambda: self._start_scan(custom_dir=None),
+            command=lambda: self._start_scan(custom_dir=None, full_pc=False),
         )
         self.quick_scan_btn.pack(side="left", padx=(0, 8))
+
+        self.full_scan_btn = ctk.CTkButton(
+            btn_row,
+            text="🖥️ Escaneo Completo (Todo el PC)",
+            fg_color="#1F3D2B",
+            hover_color="#28523A",
+            text_color=COLOR_SUCCESS,
+            font=ctk.CTkFont(size=13, weight="bold"),
+            height=36,
+            command=lambda: self._start_scan(custom_dir=None, full_pc=True),
+        )
+        self.full_scan_btn.pack(side="left", padx=(0, 8))
 
         self.folder_scan_btn = ctk.CTkButton(
             btn_row,
@@ -157,12 +169,13 @@ class SecurityScannerWindow(ctk.CTkToplevel):
         if folder:
             self._start_scan(custom_dir=Path(folder))
 
-    def _start_scan(self, custom_dir: Optional[Path]) -> None:
+    def _start_scan(self, custom_dir: Optional[Path], full_pc: bool = False) -> None:
         if self._scanning:
             return
         self._scanning = True
         self._cancel_event = threading.Event()
         self.quick_scan_btn.configure(state="disabled")
+        self.full_scan_btn.configure(state="disabled")
         self.folder_scan_btn.configure(state="disabled")
         self.stop_btn.configure(state="normal")
         self.progress_bar.set(0)
@@ -171,6 +184,7 @@ class SecurityScannerWindow(ctk.CTkToplevel):
         def worker() -> None:
             summary = run_malware_scan(
                 custom_dir=custom_dir,
+                full_pc=full_pc,
                 check_online=self.online_var.get(),
                 progress_cb=lambda msg, pct: self.after(0, self._on_progress, msg, pct),
                 cancel_event=self._cancel_event,
@@ -191,6 +205,7 @@ class SecurityScannerWindow(ctk.CTkToplevel):
     def _on_scan_complete(self, summary: ScanSummary) -> None:
         self._scanning = False
         self.quick_scan_btn.configure(state="normal")
+        self.full_scan_btn.configure(state="normal")
         self.folder_scan_btn.configure(state="normal")
         self.stop_btn.configure(state="disabled")
         self.progress_bar.set(1.0)
